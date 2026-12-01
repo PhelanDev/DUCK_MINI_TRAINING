@@ -13,7 +13,7 @@ from .catalogue import printable_parts
 from .provenance import source_receipt
 
 
-WALL_THRESHOLDS = {'PETG': 2.5, 'TPU': 2.2, 'PLA': 1.8, 'BRONZE': 1.8, 'CLEAR': 1.8}
+WALL_THRESHOLDS = {'PETG': 2.5, 'PETG_ARMOR': 2.0, 'TPU': 2.2, 'PLA': 1.8, 'BRONZE': 1.8, 'CLEAR': 2.0}
 WALL_SAMPLE_BUDGET = 512
 
 

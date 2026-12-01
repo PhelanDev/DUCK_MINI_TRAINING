@@ -2,7 +2,7 @@
 
 from build123d import Axis, fillet
 
-from ..geometry import box, cylinder
+from ..geometry import box, cylinder, rounded_box
 from ..params import M3_CLEAR, M3_INSERT, M3_INSERT_DEPTH
 from ..purchased.electronics import BOARDS
 from .interfaces import insert_boss
@@ -33,16 +33,16 @@ def electronics_sled(variant):
     # Clean central weight-saving windows keeping >= 6 mm structural perimeter & pad bridges.
     if variant == 'dual_esp32s3':
         for sy in (-1, 1):
-            tray -= box((74, 29, 6), (0, sy * 32, 1.3))
-        tray -= box((48, 16, 6), (0, 0, 1.3))
+            tray -= rounded_box((74, 29, 6), 4.0, (0, sy * 32, 1.3), Axis.Z)
+        tray -= rounded_box((48, 16, 6), 3.5, (0, 0, 1.3), Axis.Z)
     elif variant == 'rpi5':
-        tray -= box((74, 42, 6), (0, -16, 1.3))
-        tray -= box((70, 22, 6), (0, 36.7, 1.3))
-        tray -= box((78, 11.5, 6), (0, 13.5, 1.3))
+        tray -= rounded_box((74, 42, 6), 4.5, (0, -16, 1.3), Axis.Z)
+        tray -= rounded_box((70, 22, 6), 4.5, (0, 36.7, 1.3), Axis.Z)
+        tray -= rounded_box((78, 11.5, 6), 3.5, (0, 13.5, 1.3), Axis.Z)
     else:
-        tray -= box((46, 16, 6), (0, -10, 1.3))
-        tray -= box((44, 12, 6), (0, 28, 1.3))
-        tray -= box((22, 6, 6), (0, 3.5, 1.3))
+        tray -= rounded_box((46, 16, 6), 4.0, (0, -10, 1.3), Axis.Z)
+        tray -= rounded_box((44, 12, 6), 3.5, (0, 28, 1.3), Axis.Z)
+        tray -= rounded_box((22, 6, 6), 2.2, (0, 3.5, 1.3), Axis.Z)
     for x, y in TRAY_MOUNTS:
         tray -= cylinder(M3_CLEAR, 6, (x, y, -1))
     for key, (cx, cy, z) in TRAY_LAYOUTS[variant]:
@@ -57,7 +57,7 @@ def electronics_sled(variant):
                     tray += cylinder(5.6, z - 2.6,
                                      (cx + sx * (length / 2 - 7), cy + sy * (bwidth / 2 - 3), 2.6))
             for sy in (-1, 1):
-                tray += box((length - 4, 2.65, 3.6), (cx, cy + sy * (bwidth / 2 + 1.675), 4.0))
+                tray += rounded_box((length - 4, 2.65, 3.6), 1.2, (cx, cy + sy * (bwidth / 2 + 1.675), 4.0), Axis.Z)
         for x, y, top in clamp_positions(key, (cx, cy, z)):
             tray += insert_boss(x, y, 2.6, top - 2.6)
     # Through-bored M3 insert sleeves prevent thin blind floor membranes beneath bosses.

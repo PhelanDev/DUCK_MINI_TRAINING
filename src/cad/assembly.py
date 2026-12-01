@@ -2,8 +2,9 @@
 
 from build123d import Pos, Rot
 
+from . import monocoque as mono
 from .catalogue import printable_parts
-from .armor.backpacks import module_frames
+from .armor.backpacks import BACKPACK_BOLTS_TRUNK, module_frames
 from .geometry import Component
 from .kinematics import frame_transforms, location_from_matrix
 from .layout import (STATIONS, UBEC_LOCATION, CAPACITOR_LOCATION, IMU_LOCATION,
@@ -16,6 +17,7 @@ from .purchased.catalogue import purchased_parts
 from .purchased.electronics import BOARDS
 from .skeleton.electronics import COOLER_POSITION, TRAY_LAYOUTS, TRAY_MOUNTS, clamp_positions
 from .skeleton.interfaces import IDLER_BEARING_TOP, bearing_locations
+from .skeleton.torso import BELLY_SCREW_X
 from .wiring.routes import harnesses
 
 
@@ -66,14 +68,26 @@ def build_assembly(variant='rpi5', pose=None, *, armor=True, wiring=True):
     reference('neck_6803', '6803_2rs', 'trunk_base', Pos(6, 0, 34.5))
     reference('battery', 'battery_2s_2000mah', 'trunk_base', Pos(0, 0, -39.5), 'BATTERY')
     for idx, sign in enumerate((-1, 1)):
-        reference(f'belly_insert_{idx}', 'm3_insert', 'trunk_base', Pos(-47.5, sign * 18.5, -49.8))
-        reference(f'belly_screw_{idx}', 'm3x8', 'trunk_base', Pos(-47.5, sign * 18.5, -55.6))
+        reference(f'belly_insert_{idx}', 'm3_insert', 'trunk_base', Pos(BELLY_SCREW_X, sign * 18.5, -49.8))
+        reference(f'belly_screw_{idx}', 'm3x8', 'trunk_base', Pos(BELLY_SCREW_X, sign * 18.5, -55.66))
+    for idx, (y_b, z_b) in enumerate(BACKPACK_BOLTS_TRUNK):
+        reference(f'backpack_insert_{idx}', 'm3_insert', 'trunk_base', Pos(-52.0, y_b, z_b) * Rot(0, 90, 0))
+        reference(f'backpack_screw_{idx}', 'm3x12', 'trunk_base', Pos(-62.5, y_b, z_b) * Rot(0, 90, 0))
+    for idx, sign in enumerate((-1, 1)):
+        reference(f'head_cover_insert_{idx}', 'm3_insert', 'head', Pos(-16.55, sign * 22.0, 27.25) * Rot(0, 90, 0))
+        reference(f'head_cover_screw_{idx}', 'm3x8', 'head', Pos(-21.75, sign * 22.0, 27.25) * Rot(0, 90, 0))
     for side, sign, prefix in (('L', 1, 'left'), ('R', -1, 'right')):
         for idx, (bx, bz) in enumerate(THIGH_COVER_BOSSES):
             reference(f'thigh_cover_insert_{side}_{idx}', 'm3_insert', f'{prefix}_thigh',
                       Pos(bx, sign * 31.8, bz) * Rot(90 * sign, 0, 0))
             reference(f'thigh_cover_screw_{side}_{idx}', 'm3x8', f'{prefix}_thigh',
                       Pos(bx, sign * 38.6, bz) * Rot(90 * sign, 0, 0))
+        for idx, (ax, ay) in enumerate(mono.ANKLE_BOLTS_FOOT):
+            reference(f'ankle_insert_{side}_{idx}', 'm3_insert', f'{prefix}_shin', Pos(ax + 4.0, ay * sign, -54.0))
+            reference(f'ankle_screw_{side}_{idx}', 'm3x8', f'{prefix}_foot', Pos(ax, ay * sign, -5.58))
+        for idx, (sx, sy) in enumerate(mono.SOLE_BOLTS_FOOT):
+            reference(f'sole_insert_{side}_{idx}', 'm3_insert', f'{prefix}_foot', Pos(sx, sy * sign, -5.0))
+            reference(f'sole_screw_{side}_{idx}', 'm3x8_bhcs', f'{prefix}_foot', Pos(sx, sy * sign, -9.30))
     reference('ubec', 'ubec_6v_15a', 'trunk_base', UBEC_LOCATION, 'ELECTRONICS')
     reference('capacitor', 'capacitor_4700uf', 'trunk_base', CAPACITOR_LOCATION, 'ELECTRONICS')
     reference('imu', 'mpu6050', 'trunk_base', IMU_LOCATION, 'PCB')

@@ -2,7 +2,7 @@
 
 from build123d import Axis, Pos, Rot
 
-from ..geometry import box, cylinder, ring, slot
+from ..geometry import box, cylinder, ring, rounded_box, slot
 from ..params import (F623_FLANGE_SEAT, F623_SEAT, FRAME_WALL, HORN_PCD,
                       M3_CLEAR, M3_INSERT, M3_INSERT_DEPTH, MG996R)
 
@@ -36,13 +36,13 @@ def horn_plate(thickness=3):
 def bearing_plate(double=False):
     """Stepped, flanged seat; bearings insert from opposite faces when doubled."""
     depth = 8.5 if double else 4.5
-    plate = box((27, 28, depth), (0, 0, depth / 2))
+    plate = rounded_box((27, 28, depth), 4.5, (0, 0, depth / 2), Axis.Z)
     plate -= cylinder(F623_SEAT, depth + 2, (0, 0, -1))
     if double:
         plate -= cylinder(F623_FLANGE_SEAT, FLANGE_RECESS_DEPTH)
     plate -= cylinder(F623_FLANGE_SEAT, FLANGE_RECESS_DEPTH,
                       (0, 0, depth - FLANGE_RECESS_DEPTH))
-    return plate
+    return plate.clean()
 
 
 def bearing_locations(double=False):
@@ -95,5 +95,5 @@ def insert_boss(x, y, z=0, height=9):
 
 def pcb_clamp():
     # Origin sits on the boss/PCB top plane; the +Y tongue bears on the PCB edge.
-    base = box((8, 10, 2.8), (0, 2, 1.4))
-    return base - cylinder(M3_CLEAR, 5, (0, 0, -1))
+    base = rounded_box((8, 10, 2.8), 2.2, (0, 2, 1.4), Axis.Z)
+    return (base - cylinder(M3_CLEAR, 5, (0, 0, -1))).clean()

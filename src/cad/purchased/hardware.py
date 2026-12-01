@@ -27,6 +27,13 @@ def screw(length):
 
 
 @cache
+def button_screw(length):
+    """ISO 7380 low-profile M3 button-head hex socket screw (Ø5.7 x 1.65 mm head)."""
+    head = cylinder(5.7, 1.65) - extrude(RegularPolygon(2.0 / 3**0.5, 6), amount=1.1)
+    return head + cylinder(3.0, length, (0, 0, 1.65))
+
+
+@cache
 def insert():
     return ring(4.05, 3, 5)
 

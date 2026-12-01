@@ -4,10 +4,11 @@ import numpy as np
 from build123d import CenterOf
 
 
-DENSITY_KG_MM3 = {'PETG': 1.27e-6, 'PLA': 1.24e-6, 'BRONZE': 1.24e-6,
+DENSITY_KG_MM3 = {'PETG': 1.27e-6, 'PETG_ARMOR': 1.27e-6, 'PLA': 1.24e-6, 'BRONZE': 1.24e-6,
                   'CLEAR': 1.27e-6, 'TPU': 1.20e-6, 'EVA': 0.1e-6,
                   'WIRE': 2.0e-6}
-FDM_RIGID_MATERIALS = ('PLA', 'PETG', 'BRONZE', 'CLEAR')
+FDM_RIGID_MATERIALS = ('PLA', 'PETG', 'PETG_ARMOR', 'BRONZE', 'CLEAR')
+DEFAULT_POLYMER_FILL_RATIO = 0.68
 HARNESS_LINK_MAP = {
     'head_harness': 'trunk_base',
     'main_power': 'trunk_base',
@@ -79,13 +80,14 @@ def link_inertial_properties(variant='rpi5', *, polymer_fill_ratio=0.60):
     return links
 
 
-def mass_properties(parts):
+def mass_properties(parts, *, polymer_fill_ratio=DEFAULT_POLYMER_FILL_RATIO):
     parts = tuple(parts)
     if not parts:
         raise ValueError('Cannot integrate an empty assembly')
     if any(not np.isfinite(p.shape.volume) or p.shape.volume <= 0 for p in parts):
         raise ValueError('All mass-bearing shapes must have finite positive volume')
-    masses = np.array([part_mass(p) for p in parts])
+    masses = np.array([part_mass(p, polymer_fill_ratio=polymer_fill_ratio) for p in parts])
+    solid_masses = np.array([part_mass(p, polymer_fill_ratio=1.0) for p in parts])
     centers = np.array([tuple(p.shape.center(CenterOf.MASS)) for p in parts])
     total = float(masses.sum())
     if total <= 0:
@@ -96,7 +98,10 @@ def mass_properties(parts):
         tensor = np.array(part.shape.matrix_of_inertia) * (mass / part.shape.volume)
         delta = com - center
         inertia += tensor + mass * (np.dot(delta, delta) * np.eye(3) - np.outer(delta, delta))
-    return {'mass_kg': total, 'com_m': (center * 1e-3).tolist(),
+    ratio = float(polymer_fill_ratio)
+    return {'mass_kg': total, 'solid_mass_kg': float(solid_masses.sum()),
+            'polymer_fill_ratio': ratio,
+            'com_m': (center * 1e-3).tolist(),
             'inertia_kg_m2': (inertia * 1e-6).tolist(),
-            'method': 'B-rep volume integration; nominal catalog masses; solid printed polymer',
-            'measured_hardware': False, 'infill_compensated': False}
+            'method': 'B-rep volume integration; nominal catalog masses; FDM fill compensated for rigid printed polymers',
+            'measured_hardware': False, 'infill_compensated': ratio < 1.0}

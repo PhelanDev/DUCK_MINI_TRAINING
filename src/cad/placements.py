@@ -12,7 +12,7 @@ def print_placements(variant):
         frame = location if location is not None else Pos(*pos) * Rot(*rot)
         placements.append((key, key, link, frame))
 
-    for name in ('trunk_front', 'trunk_bottom', 'battery_hatch'):
+    for name in ('trunk_front', 'battery_hatch'):
         put(name)
     put('battery_foam_spacer', pos=(0, 0, -48.5))
     put('neck_link', 'neck')

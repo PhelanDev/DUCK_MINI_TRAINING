@@ -3,7 +3,7 @@
 from functools import cache
 
 from .electronics import BOARDS, active_cooler, board_model
-from .hardware import flanged_bearing, insert, neck_bearing, nyloc, screw, washer
+from .hardware import button_screw, flanged_bearing, insert, neck_bearing, nyloc, screw, washer
 from .servo import horn_25t, mg996r
 from ..geometry import box, cylinder, ring
 
@@ -23,6 +23,7 @@ def purchased_parts():
         'capacitor_4700uf': (cylinder(18, 35), 0.009),
         'main_switch': (box((19, 13, 22)), 0.005),
         'xt30_connector': (box((14, 12, 7)), 0.0025),
+        'm3x8_bhcs': (button_screw(8), 0.0005 + 8 * 0.000045),
     })
     for length in (6, 8, 12, 14, 18, 20):
         parts[f'm3x{length}'] = (screw(length), 0.0005 + length * 0.000045)

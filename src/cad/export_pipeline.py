@@ -5,6 +5,7 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+import shutil
 
 import numpy as np
 import trimesh
@@ -19,9 +20,9 @@ from .print_plates import pack_plates
 from .provenance import source_receipt
 
 
-FOLDERS = {'PETG': '0_Shared_PETG_Khung', 'PLA': '1_Shared_PLA_VoGiap',
-           'BRONZE': '1_Shared_PLA_VoGiap', 'CLEAR': '1_Shared_PLA_VoGiap',
-           'TPU': '2_Shared_TPU_DeChan'}
+FOLDERS = {'PETG': '0_Shared_PETG_Khung', 'PETG_ARMOR': '1_Shared_PETG_VoGiap',
+           'CLEAR': '1_Shared_PETG_VoGiap', 'PLA': '1_Shared_PETG_VoGiap',
+           'BRONZE': '1_Shared_PETG_VoGiap', 'TPU': '2_Shared_TPU_DeChan'}
 VARIANT_FOLDERS = dict(zip(VARIANTS, ('3_Variant_Pi5', '4_Variant_PiZero2W',
                                     '5_Variant_DualESP32S3')))
 
@@ -56,6 +57,8 @@ def clean_tessellation(mesh, name, expected_volume=None):
 def export_drafts(output, variants=VARIANTS):
     output = Path(output)
     step, stl = output / 'step', output / 'print_oriented'
+    shutil.rmtree(stl, ignore_errors=True)
+    shutil.rmtree(output / 'plates_3mf', ignore_errors=True)
     step.mkdir(parents=True, exist_ok=True)
     stl.mkdir(parents=True, exist_ok=True)
     (output / 'manifest.json').write_text(json.dumps({

@@ -98,7 +98,7 @@ def test_backpack_housing_lid_and_tray_are_geometrically_compatible(variant):
 
 
 def test_battery_pack_foam_and_sliding_hatch_do_not_interpenetrate():
-    wanted = {'trunk_bottom', 'battery_hatch', 'battery_foam_spacer',
+    wanted = {'trunk_front', 'battery_hatch', 'battery_foam_spacer',
               'battery', 'battery_connector', 'main_power',
               'belly_insert_0', 'belly_insert_1', 'belly_screw_0', 'belly_screw_1'}
     parts = [p for p in build_assembly() if p.name in wanted]
@@ -108,15 +108,18 @@ def test_battery_pack_foam_and_sliding_hatch_do_not_interpenetrate():
 
 
 def test_universal_belly_bay_clears_stacked_103450_dual_18650_xt30_channel_and_m3_bosses():
-    tb = printable_parts()['trunk_bottom'][0]
-    bh = printable_parts()['battery_hatch'][0]
+    parts = printable_parts()
+    assert 'trunk_bottom' not in parts
+    tf = parts['trunk_front'][0]
+    bh = parts['battery_hatch'][0]
+    assert tf.bounding_box().min.X == pytest.approx(-52.0, abs=1e-3)
     # Open XT30 wire tunnel from cavity to rear bay and open underside access.
-    assert not tb.is_inside(Vector(-41.25, 0, -36.5))
-    assert not tb.is_inside(Vector(-49.5, 0, -49.0))
-    # Physical Ø4.05 mm M3 heat-set insert pockets inside solid PETG rear bosses at X=-47.5, Y=±18.5.
+    assert not tf.is_inside(Vector(-41.25, 0, -36.5))
+    assert not tf.is_inside(Vector(-49.5, 0, -49.0))
+    # Physical Ø4.05 mm M3 heat-set insert pockets inside solid PETG rear bosses at X=-46.5, Y=±18.5.
     for sign in (-1, 1):
-        assert not tb.is_inside(Vector(-47.5 + 2.00, sign * 18.5, -47.0))
-        assert tb.is_inside(Vector(-47.5 + 2.10, sign * 18.5, -47.0))
+        assert not tf.is_inside(Vector(-46.5 + 2.00, sign * 18.5, -47.0))
+        assert tf.is_inside(Vector(-46.5 + 2.10, sign * 18.5, -47.0))
     belly_fasteners = [
         p for p in build_assembly(wiring=False)
         if p.name in {'belly_insert_0', 'belly_insert_1', 'belly_screw_0', 'belly_screw_1'}
@@ -127,12 +130,38 @@ def test_universal_belly_bay_clears_stacked_103450_dual_18650_xt30_channel_and_m
         ('dual_18650_holder', Pos(0, 0, -38.5) * box((77.0, 41.0, 21.0))),
     ):
         report = interference([
-            Component('trunk_bottom', 'trunk_base', tb, 'PETG'),
+            Component('trunk_front', 'trunk_base', tf, 'PETG_ARMOR'),
             Component('battery_hatch', 'trunk_base', bh, 'PETG'),
             Component(name, 'trunk_base', bshape, 'BATTERY'),
             *belly_fasteners,
         ])
         assert report['passed'], (name, report['interferences'])
+
+
+def test_wave17_four_joint_fastener_mating_flush_backpack_and_sealed_foot_roof():
+    parts = printable_parts()
+    assert parts['foot_L'][0].is_inside(Vector(26.0, 10.5, 1.8))
+    assert parts['foot_L'][0].is_inside(Vector(-20.0, 10.5, 1.8))
+    expected_fasteners = (
+        {f'backpack_insert_{i}' for i in range(4)}
+        | {f'backpack_screw_{i}' for i in range(4)}
+        | {'head_cover_insert_0', 'head_cover_insert_1', 'head_cover_screw_0', 'head_cover_screw_1'}
+        | {f'ankle_insert_{s}_{i}' for s in ('L', 'R') for i in range(4)}
+        | {f'ankle_screw_{s}_{i}' for s in ('L', 'R') for i in range(4)}
+        | {f'sole_insert_{s}_{i}' for s in ('L', 'R') for i in range(4)}
+        | {f'sole_screw_{s}_{i}' for s in ('L', 'R') for i in range(4)}
+    )
+    for variant in VARIANTS:
+        suffix = VARIANT_SUFFIX[variant]
+        asm = build_assembly(variant, wiring=False)
+        by_name = {c.name: c for c in asm}
+        assert by_name['trunk_front'].shape.bounding_box().min.X == pytest.approx(-52.0, abs=1e-3)
+        assert by_name[f'trunk_back_cover_{suffix}'].shape.bounding_box().max.X == pytest.approx(-52.0, abs=1e-3)
+        assert expected_fasteners <= set(by_name)
+        assert by_name['sole_screw_L_0'].sku == 'm3x8_bhcs'
+        assert by_name['sole_screw_L_0'].shape.bounding_box().min.Z >= 0.5
+        report = interference(build_assembly(variant, wiring=True))
+        assert report['passed'], (variant, report['interferences'])
 
 
 def test_microduck_leg_outer_haunch_flat_inner_plate_and_sleek_shin_bounds():
@@ -154,6 +183,7 @@ def test_microduck_leg_outer_haunch_flat_inner_plate_and_sleek_shin_bounds():
     for bx, bz in ((-7.0, -37.5), (17.5, -23.5)):
         assert not th.is_inside(Vector(bx + 2.00, 28.0, bz))
         assert th.is_inside(Vector(bx + 2.15, 28.0, bz))
+        assert th.is_inside(Vector(bx + 4.40, 28.0, bz))
     # Physical MG996R +Y drop-in insertion clearance (open side mouth before cover installation).
     pp = purchased_parts()
     st_kp = STATION_BY_JOINT['left_knee_pitch']
@@ -174,13 +204,22 @@ def test_microduck_leg_outer_haunch_flat_inner_plate_and_sleek_shin_bounds():
     # Sleek shin tucked behind outer thigh cover without protruding hub caps.
     assert sh.bounding_box().max.Y <= 32.0
     assert sh.bounding_box().min.Y >= -35.0
-    # Detachable inboard idler nut covers (single solid, uniform DfAM wall, straight-in 5.5 mm socket access).
-    for cap_name, expected_mat in (('thigh_idler_cap_L', 'PLA'), ('shin_idler_cap_L', 'PETG')):
+    for y_throat in (-27.9, 27.9):
+        throat = sh & (Pos(0, y_throat, 0) * box((100, 0.02, 120)))
+        assert throat.volume / 0.02 >= 180.0, y_throat
+        assert throat.bounding_box().size.Z >= 10.0, y_throat
+    for z_slice in (-32.0, -38.0):
+        assert len((sh & (Pos(0, 0, z_slice) * box((100, 100, 0.02)))).solids()) == 1, z_slice
+    # Detachable inboard idler nut covers (single solid, uniform PETG wall, 0.125 mm radial press fit, straight-in 5.5 mm socket access).
+    for cap_name, expected_mat in (('thigh_idler_cap_L', 'PETG'), ('shin_idler_cap_L', 'PETG')):
         cap_shape, cap_mat, _, _ = parts[cap_name]
         assert cap_mat == expected_mat
         assert cap_shape.is_valid and len(cap_shape.solids()) == 1
         wall_rep = sample_wall_thickness(cap_shape, required_wall(cap_mat), max_samples=256)
         assert wall_rep['observed_below_requirement'] is False, (cap_name, wall_rep)
+    thigh_cap = parts['thigh_idler_cap_L'][0]
+    assert th.is_inside(Vector(8.45, -30.0, 0.0)) and not th.is_inside(Vector(8.55, -30.0, 0.0))
+    assert not thigh_cap.is_inside(Vector(8.58, -30.0, 0.0)) and thigh_cap.is_inside(Vector(8.68, -30.0, 0.0))
     hip_drv = Pos(0, -31.75, 0) * Rot(90, 0, 0) * cylinder(10.5, 45.0)
     knee_drv = Pos(0, -31.75, 0) * Rot(90, 0, 0) * cylinder(10.5, 45.0)
     assert (hip_drv & th).volume <= 1e-4
@@ -299,7 +338,15 @@ def test_wave15_dfam_wall_fixes_hold_without_thin_wafers():
         for y in (-6.0, 0.0, 6.0):
             hits = foot.find_intersection_points(Axis(Vector(x, y, -10.0), Vector(0, 0, 1)))
             zs = sorted(pt.Z for pt, _ in hits)
-            assert len(zs) >= 2 and zs[1] - zs[0] >= 2.0, (x, y, zs)
+            assert len(zs) >= 2 and zs[1] - zs[0] >= 2.5, (x, y, zs)
+
+    bp_rpi5 = parts['trunk_back_cover_rpi5'][0]
+    for bx in (-44.0, 44.0):
+        for by in (-46.0, 46.0):
+            assert bp_rpi5.is_inside(Vector(bx + 4.2, by, -14.0)), (bx, by)
+    sole = parts['sole_tread_L'][0]
+    assert not sole.is_inside(Vector(4.0, 0.0, -9.8))
+    assert sole.is_inside(Vector(4.0, 0.0, -9.2))
 
     for name, (shape, mat, _, _) in parts.items():
         if mat == "EVA":

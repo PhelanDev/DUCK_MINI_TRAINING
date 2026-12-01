@@ -21,24 +21,23 @@ def printable_parts():
         shape.label = name
         parts[name] = (shape, material, wall, variant)
 
-    add('trunk_front', mono.trunk_front(), 'PLA', 2.0)
-    for name, factory in (('trunk_bottom', mono.trunk_bottom),
-                          ('battery_hatch', battery_hatch), ('neck_link', mono.neck_link)):
+    add('trunk_front', mono.trunk_front(), 'PETG_ARMOR', 2.2)
+    for name, factory in (('battery_hatch', battery_hatch), ('neck_link', mono.neck_link)):
         add(name, factory())
-    add('head_front', mono.head_front(), 'PLA', 2.0)
-    add('head_rear_cover', mono.head_rear_cover(), 'PLA', 2.0)
+    add('head_front', mono.head_front(), 'PETG_ARMOR', 2.2)
+    add('head_rear_cover', mono.head_rear_cover(), 'PETG_ARMOR', 2.2)
     add('visor_lens', mono.visor_lens(), 'CLEAR', 2.4)
     add('battery_foam_spacer', box((70, 32, 2)), 'EVA', 2)
     for side in ('L', 'R'):
         for name, factory, material, wall in (
             ('hip_clevis', mono.hip_clevis, 'PETG', 2.8),
-            ('thigh', mono.thigh_shell, 'PLA', 2.2),
-            ('thigh_cover', mono.thigh_cover, 'PLA', 2.0),
-            ('thigh_idler_cap', mono.thigh_idler_cap, 'PLA', 2.0),
+            ('thigh', mono.thigh_shell, 'PETG', 2.6),
+            ('thigh_cover', mono.thigh_cover, 'PETG_ARMOR', 2.2),
+            ('thigh_idler_cap', mono.thigh_idler_cap, 'PETG', 2.6),
             ('shin', mono.shin_shell, 'PETG', 2.6),
             ('shin_idler_cap', mono.shin_idler_cap, 'PETG', 2.6),
-            ('foot', mono.integrated_foot, 'PLA', 2.2),
-            ('sole_tread', mono.sole_tread, 'TPU', 2.4),
+            ('foot', mono.integrated_foot, 'PETG', 2.6),
+            ('sole_tread', mono.sole_tread, 'PETG', 2.6),
         ):
             shape = factory()
             if side == 'R':
@@ -47,5 +46,5 @@ def printable_parts():
     for variant in VARIANTS:
         suffix = VARIANT_SUFFIX[variant]
         add(f'trunk_back_sled_{suffix}', electronics_sled(variant), variant=variant)
-        add(f'trunk_back_cover_{suffix}', backpack(variant), 'PLA', 2.2, variant)
+        add(f'trunk_back_cover_{suffix}', backpack(variant), 'PETG_ARMOR', 2.2, variant)
     return parts

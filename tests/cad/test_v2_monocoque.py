@@ -53,7 +53,7 @@ def test_catalogue_exports_only_used_parts_and_no_more_than_32_stls():
     assert 25 <= len(stls) <= 32
     assert 'beak' not in catalogue
     assert 'reactor_bezel' not in catalogue and 'reactor_diffuser' not in catalogue
-    assert all(material != 'BRONZE' for _, material, _, _ in catalogue.values())
+    assert {material for _, material, _, _ in catalogue.values()} == {'PETG', 'PETG_ARMOR', 'CLEAR', 'EVA'}
 
 
 def test_assembly_hero_render_excludes_hardware_only_views_keep_it():

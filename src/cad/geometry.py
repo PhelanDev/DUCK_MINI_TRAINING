@@ -2,11 +2,16 @@
 
 from dataclasses import dataclass, replace
 
-from build123d import Align, Box, Cylinder, Part, Pos
+from build123d import Align, Axis, Box, Cylinder, Part, Pos, fillet
 
 
 def box(size, center=(0, 0, 0)):
     return Pos(*center) * Box(*size)
+
+
+def rounded_box(size, radius, center=(0, 0, 0), axis=Axis.Z):
+    """Fillet the 4 box edges parallel to `axis` to eliminate sharp 90-degree corners."""
+    return Pos(*center) * fillet(box(size).edges().filter_by(axis), radius)
 
 
 def cylinder(diameter, height, base=(0, 0, 0)):

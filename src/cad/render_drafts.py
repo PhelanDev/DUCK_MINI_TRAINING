@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_OUTPUT = ROOT / 'artifacts/cad/draft/media'
 COLORS = {
     'PLA': (0.44, 0.49, 0.54, 1),
+    'PETG_ARMOR': (0.44, 0.49, 0.54, 1),
     'PETG': (0.13, 0.16, 0.19, 1),
     'TPU': (0.06, 0.07, 0.08, 1),
     'BRONZE': (0.27, 0.16, 0.09, 1),
@@ -84,7 +85,7 @@ def _scene_xml(parts, mesh_dir, *, exploded=False):
         mesh_name = f'part_{index:03d}'
         mesh_path = mesh_dir / f'{mesh_name}.stl'
         export_stl(part.shape, mesh_path, tolerance=0.08, angular_tolerance=0.15)
-        color = COLORS.get(part.material, COLORS['PETG'])
+        color = COLORS['TPU'] if part.name.startswith('sole_tread_') else COLORS.get(part.material, COLORS['PETG'])
         rgba = ' '.join(f'{value:.4g}' for value in color)
         material_name = f'material_{index:03d}'
         ET.SubElement(asset, 'material', name=material_name, rgba=rgba,
