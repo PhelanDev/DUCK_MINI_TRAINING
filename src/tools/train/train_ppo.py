@@ -398,7 +398,7 @@ def apply_timeout_bootstrap(
     return out
 
 
-def deterministic_eval_protocol(model_path, terrain_mode, obs_dim, squash_actions):
+def deterministic_eval_protocol(model_path, terrain_mode, obs_dim, squash_actions, max_action_delay: int = 0):
     """Identity of the fixed benchmark used for walking checkpoint selection."""
     path = Path(model_path).resolve()
     return {
@@ -407,6 +407,7 @@ def deterministic_eval_protocol(model_path, terrain_mode, obs_dim, squash_action
         "model_path": path.relative_to(REPO_ROOT).as_posix() if path.is_relative_to(REPO_ROOT) else str(path),
         "terrain_mode": terrain_mode, "obs_dim": obs_dim,
         "squash_actions": bool(squash_actions), "mode": "walk",
+        "max_action_delay": int(max_action_delay),
     }
 
 
@@ -434,7 +435,7 @@ def evaluate_deterministic_rollout(
     obs_rms: RunningMeanStd,
     model_path: Union[str, Path],
     stage: int,
-    terrain_mode: str = "hurdles",
+    terrain_mode: str = "stairs",
     stand_still: bool = False,
     max_steps: int = 250,
     device: Union[str, torch.device] = "cpu",
@@ -443,6 +444,7 @@ def evaluate_deterministic_rollout(
     num_episodes: int = 3,
     commands: Optional[List[float]] = None,
     seeds: Optional[List[int]] = None,
+    max_action_delay: int = 0,
 ) -> Tuple[float, float]:
     """Mean final displacement and mean episode step reward on fixed resets."""
     if num_episodes < 1 or max_steps < 1:
@@ -458,6 +460,7 @@ def evaluate_deterministic_rollout(
         model_path=str(model_path), num_envs=1, decimation=10, stage=stage,
         terrain_mode=terrain_mode, stand_still=stand_still,
         friction_range=(1.2, 1.2), randomize_pillars=False,
+        max_action_delay_steps=int(max_action_delay),
     )
     if runner.num_envs != 1:
         raise ValueError("Deterministic evaluation requires a dedicated single-env runner")
@@ -595,7 +598,7 @@ def train_ppo(
     hold_iters: int = 5,
     resume: bool = False,
     load_checkpoint: Optional[Union[str, Path]] = None,
-    terrain_mode: str = "hurdles",
+    terrain_mode: str = "stairs",
     log_interval: int = 50,
     save_interval: int = 250,
     stand_first: bool = False,
@@ -1015,7 +1018,9 @@ def train_ppo(
         "action_std_mean": initial_action_std,
     }
 
-    eval_protocol = deterministic_eval_protocol(sim_model_path, terrain_mode, obs_dim, model.squash_actions)
+    eval_protocol = deterministic_eval_protocol(
+        sim_model_path, terrain_mode, obs_dim, model.squash_actions, max_action_delay=max_action_delay
+    )
 
     def checkpoint_payload(iteration, stage, selection):
         return {
@@ -1355,11 +1360,12 @@ def train_ppo(
                         model_path=str(sim_model_path), num_envs=1, decimation=10,
                         stage=rollout_stage, terrain_mode=terrain_mode, stand_still=False,
                         friction_range=(1.2, 1.2), randomize_pillars=False,
+                        max_action_delay_steps=int(max_action_delay),
                     )
                 det_x, det_reward = evaluate_deterministic_rollout(
                     model=model, obs_rms=obs_rms, model_path=sim_model_path,
                     stage=rollout_stage, terrain_mode=terrain_mode, max_steps=250,
-                    device=dev, eval_runner=eval_runner,
+                    device=dev, eval_runner=eval_runner, max_action_delay=int(max_action_delay),
                 )
                 metrics["det_distance_x"], metrics["det_reward"] = det_x, det_reward
                 candidate = {
@@ -1505,7 +1511,7 @@ def main():
     parser.add_argument("--hold-iters", type=int, default=5, help="Number of consecutive iterations required to advance stage (default: 5)")
     parser.add_argument("--resume", action="store_true", help="Resume training from existing save-path checkpoint")
     parser.add_argument("--load-checkpoint", type=str, default=None, help="Path to checkpoint file to resume from")
-    parser.add_argument("--terrain", type=str, choices=["hurdles", "stairs"], default="hurdles", help="Terrain mode: 'hurdles' or 'stairs'")
+    parser.add_argument("--terrain", type=str, choices=["flat", "stairs", "hurdles"], default="stairs", help="Terrain mode: 'flat', 'stairs', or 'hurdles' (default: stairs)")
     parser.add_argument("--log-interval", type=int, default=50, help="Print training logs every N iterations (default: 50)")
     parser.add_argument("--save-interval", type=int, default=250, help="Save periodic checkpoint every N iterations (default: 250)")
     parser.add_argument("--stand-first", action="store_true", help="Start training with zero velocity commands (stand still curriculum) until stable")

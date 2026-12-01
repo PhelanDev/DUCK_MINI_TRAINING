@@ -89,7 +89,7 @@ def test_parallel_sim_runner_limp_fall_reduces_servo_torque_before_impact():
         for _ in range(3):
             for sim in (sim_normal, sim_limp):
                 d = sim.datas[0]
-                d.qpos[2] = 0.128
+                d.qpos[2] = 0.202
                 d.qpos[3:7] = [np.cos(np.pi / 12), 0.0, np.sin(np.pi / 12), 0.0]
                 d.qvel[4] = 3.0
                 mujoco.mj_forward(sim.model, d)
@@ -102,7 +102,7 @@ def test_parallel_sim_runner_limp_fall_reduces_servo_torque_before_impact():
         # On the next control step, limp runner must apply scaled KP torques (< normal runner)
         for sim in (sim_normal, sim_limp):
             d = sim.datas[0]
-            d.qpos[2] = 0.128
+            d.qpos[2] = 0.202
             d.qpos[3:7] = [np.cos(np.pi / 12), 0.0, np.sin(np.pi / 12), 0.0]
             d.qvel[4] = 3.0
             d.qpos[7:15] = sim.cfg.nominal_qpos

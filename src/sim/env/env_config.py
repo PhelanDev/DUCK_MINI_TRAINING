@@ -125,12 +125,12 @@ class MicroDuck8DoFConfig:
         default_factory=lambda: {
             "head_yaw": (-1.57, 1.57),
             "head_pitch": (-0.52, 0.78),
-            "left_hip_roll": (-0.25, 0.25),
-            "left_hip_pitch": (-0.50, 0.50),
-            "left_knee_pitch": (0.0, 0.85),
-            "right_hip_roll": (-0.25, 0.25),
-            "right_hip_pitch": (-0.50, 0.50),
-            "right_knee_pitch": (0.0, 0.85),
+            "left_hip_roll": (-0.38, 0.38),
+            "left_hip_pitch": (-0.70, 0.50),
+            "left_knee_pitch": (0.0, 0.90),
+            "right_hip_roll": (-0.38, 0.38),
+            "right_hip_pitch": (-0.70, 0.50),
+            "right_knee_pitch": (0.0, 0.90),
         }
     )
 
@@ -168,12 +168,12 @@ class MicroDuck8DoFConfig:
         default_factory=lambda: {
             "head_yaw": 0.15,
             "head_pitch": 0.15,
-            "left_hip_roll": 0.25,
-            "left_hip_pitch": 0.45,
-            "left_knee_pitch": 0.50,
-            "right_hip_roll": 0.25,
-            "right_hip_pitch": 0.45,
-            "right_knee_pitch": 0.50,
+            "left_hip_roll": 0.38,
+            "left_hip_pitch": 0.55,
+            "left_knee_pitch": 0.65,
+            "right_hip_roll": 0.38,
+            "right_hip_pitch": 0.55,
+            "right_knee_pitch": 0.65,
         }
     )
 
@@ -196,13 +196,13 @@ class MicroDuck8DoFConfig:
             "obstacle_avoidance": 0.2,
             "corridor_clearance": 0.4,
             "sigma_obs": 0.3,
-            "foot_clearance": 2.0,
-            "target_foot_height": 0.015,
+            "foot_clearance": 400.0,
+            "target_foot_height": 0.022,
             "stumble": 0.5,
             "w_centering": 1.5,
             "stair_ascent": 1.5,
             "alive_bonus": 0.05,
-            "fall_penalty": -5.0,
+            "fall_penalty": -15.0,
             "standstill_penalty": -0.5,
             "feet_air_time": 2.0,
             "emotion_tracking": 0.5,
@@ -455,9 +455,9 @@ def compute_gait_phase(
 def compute_reference_gait_targets(
     clock_sin: Union[float, np.ndarray],
     clock_cos: Union[float, np.ndarray],
-    roll_amp: float = 0.06,
-    pitch_amp: float = 0.07,
-    knee_amp: float = 0.06,
+    roll_amp: float = 0.18,
+    pitch_amp: float = 0.12,
+    knee_amp: float = 0.38,
 ) -> np.ndarray:
     """Compute phase-locked 8D reference joint targets synchronized with gait_sync."""
     c_sin = np.asarray(clock_sin, dtype=np.float32)
@@ -469,10 +469,12 @@ def compute_reference_gait_targets(
 
     l_lift = np.maximum(0.0, s)
     r_lift = np.maximum(0.0, -s)
-    l_roll = -float(roll_amp) * s
-    r_roll = -float(roll_amp) * s
-    l_pitch = -0.15 - 0.5 * float(knee_amp) * l_lift + float(pitch_amp) * c
-    r_pitch = -0.15 - 0.5 * float(knee_amp) * r_lift - float(pitch_amp) * c
+    stance_roll = float(roll_amp)
+    swing_roll = 0.5 * stance_roll
+    l_roll = swing_roll * l_lift + stance_roll * r_lift
+    r_roll = -stance_roll * l_lift - swing_roll * r_lift
+    l_pitch = -0.15 - float(knee_amp) * l_lift + float(pitch_amp) * c
+    r_pitch = -0.15 - float(knee_amp) * r_lift - float(pitch_amp) * c
     l_knee = 0.15 + float(knee_amp) * l_lift
     r_knee = 0.15 + float(knee_amp) * r_lift
     head_yaw = 0.05 * s
@@ -1052,7 +1054,7 @@ def compute_rewards(
 
     # 9. Foot clearance reward & stumble penalty
     if foot_z is not None and foot_vel_xy is not None and foot_contact_forces is not None:
-        target_h = weights.get("target_foot_height", 0.015)
+        target_h = weights.get("target_foot_height", 0.022)
         r_clearance, r_stumble = compute_foot_clearance_and_stumble(
             foot_z=foot_z,
             foot_vel_xy=foot_vel_xy,
@@ -1359,7 +1361,7 @@ def compute_rewards(
         "foot_slip_penalty": weights.get("foot_slip_penalty", -0.8) * r_foot_slip,
         "obstacle_avoidance": weights.get("obstacle_avoidance", 0.2) * r_obstacle,
         "corridor_clearance": weights.get("corridor_clearance", 0.4) * r_corridor_clearance,
-        "foot_clearance": weights.get("foot_clearance", 2.0) * r_clearance,
+        "foot_clearance": weights.get("foot_clearance", 400.0) * r_clearance,
         "stumble": weights.get("stumble", 0.5) * r_stumble,
         "w_centering": weights.get("w_centering", 1.5) * r_centering if terrain_mode == "stairs" else zero_val,
         "stair_ascent": weights.get("stair_ascent", 0.0) * r_stair_ascent,

@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import sys
+import numpy as np
 import pytest
 import mujoco
 
@@ -289,3 +290,42 @@ def test_set_stage_clears_completed_buffers_only_on_change():
         assert len(runner.completed_distances_y) == 0
     finally:
         runner.close()
+
+
+def test_flat_and_stairs_submerge_pillars_and_stage1_enforces_yaw_fallen():
+    """Verify flat/stairs modes hide blind slalom pillars and Stage 1 blocks sideways reward farming."""
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    for mode, stage in (("flat", 0), ("stairs", 1), ("stairs", 3)):
+        runner = ParallelSimRunner(model_path="src/robot/cyberduck_v2.xml", num_envs=1, stage=stage, terrain_mode=mode)
+        try:
+            assert runner._has_active_obstacles() is False
+        finally:
+            runner.close()
+
+    hurdles_runner = ParallelSimRunner(model_path="src/robot/cyberduck_v2.xml", num_envs=1, stage=1, terrain_mode="hurdles")
+    try:
+        assert hurdles_runner._has_active_obstacles() is True
+        # Stage 1 with active pillars terminates on extreme sideways yaw (> 1.35 rad) under straight cmd
+        hurdles_runner.reset()
+        hurdles_runner.commands[0] = [0.20, 0.0, 0.0]
+        yaw_145 = 1.45
+        hurdles_runner.datas[0].qpos[3:7] = [float(np.cos(yaw_145 / 2.0)), 0.0, 0.0, float(np.sin(yaw_145 / 2.0))]
+        mujoco.mj_forward(hurdles_runner.model, hurdles_runner.datas[0])
+        _, _, dones_h, infos_h = hurdles_runner.step(np.zeros((1, 8), dtype=np.float32))
+        assert bool(infos_h[0]["yaw_fallen"]) is True and bool(dones_h[0]) is True
+    finally:
+        hurdles_runner.close()
+
+    stairs_runner = ParallelSimRunner(model_path="src/robot/cyberduck_v2.xml", num_envs=1, stage=1, terrain_mode="stairs")
+    try:
+        stairs_runner.reset()
+        stairs_runner.commands[0] = [0.20, 0.0, 0.0]
+        yaw_110 = 1.10
+        stairs_runner.datas[0].qpos[3:7] = [float(np.cos(yaw_110 / 2.0)), 0.0, 0.0, float(np.sin(yaw_110 / 2.0))]
+        mujoco.mj_forward(stairs_runner.model, stairs_runner.datas[0])
+        _, _, dones_s, infos_s = stairs_runner.step(np.zeros((1, 8), dtype=np.float32))
+        assert bool(infos_s[0]["yaw_fallen"]) is True and bool(dones_s[0]) is True
+    finally:
+        stairs_runner.close()
+

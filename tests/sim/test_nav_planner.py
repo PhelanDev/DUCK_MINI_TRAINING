@@ -133,7 +133,7 @@ def test_parallel_sim_runner_nav_planner_integration():
         p_pos = runner.model.geom_pos[pillar_gid]
         runner.datas[0].qpos[0] = p_pos[0] - 0.25  # 25cm in front of pillar
         runner.datas[0].qpos[1] = p_pos[1]
-        runner.datas[0].qpos[2] = 0.128
+        runner.datas[0].qpos[2] = 0.202
         runner.datas[0].qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
         runner.datas[0].qvel[:] = 0.0
         mujoco.mj_forward(runner.model, runner.datas[0])
@@ -145,7 +145,7 @@ def test_parallel_sim_runner_nav_planner_integration():
         # Place robot at goal position -> commands zeroed
         runner.datas[0].qpos[0] = 2.0
         runner.datas[0].qpos[1] = 0.0
-        runner.datas[0].qpos[2] = 0.128
+        runner.datas[0].qpos[2] = 0.202
         runner.datas[0].qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
         runner.datas[0].qvel[:] = 0.0
         mujoco.mj_forward(runner.model, runner.datas[0])
@@ -180,7 +180,7 @@ def test_nav_planner_stage0_bearing_heading_and_yaw_termination(goal_xy, yaw):
     try:
         runner.reset()
         d = runner.datas[0]
-        d.qpos[0:3] = [0.0, 0.0, 0.128]
+        d.qpos[0:3] = [0.0, 0.0, 0.202]
         d.qpos[3:7] = [np.cos(yaw / 2.0), 0.0, 0.0, np.sin(yaw / 2.0)]
         d.qvel[:] = 0.0
         mujoco.mj_forward(runner.model, d)
@@ -215,7 +215,7 @@ def test_nav_planner_stage0_bearing_heading_and_yaw_termination(goal_xy, yaw):
         # Large bearing error (> 1.0 rad) when commanding straight walk triggers bearing-relative yaw_fallen
         runner.reset()
         d = runner.datas[0]
-        d.qpos[0:3] = [0.0, 0.0, 0.128]
+        d.qpos[0:3] = [0.0, 0.0, 0.202]
         far_off_yaw = yaw + 1.2
         d.qpos[3:7] = [np.cos(far_off_yaw / 2.0), 0.0, 0.0, np.sin(far_off_yaw / 2.0)]
         d.qvel[:] = 0.0

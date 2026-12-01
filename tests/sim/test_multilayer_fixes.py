@@ -25,12 +25,12 @@ def test_residual_action_scales_spec():
     expected_scales = {
         "head_yaw": 0.15,
         "head_pitch": 0.15,
-        "left_hip_roll": 0.25,
-        "left_hip_pitch": 0.45,
-        "left_knee_pitch": 0.50,
-        "right_hip_roll": 0.25,
-        "right_hip_pitch": 0.45,
-        "right_knee_pitch": 0.50,
+        "left_hip_roll": 0.38,
+        "left_hip_pitch": 0.55,
+        "left_knee_pitch": 0.65,
+        "right_hip_roll": 0.38,
+        "right_hip_pitch": 0.55,
+        "right_knee_pitch": 0.65,
     }
     assert hasattr(cfg, "RESIDUAL_ACTION_SCALE")
     assert cfg.RESIDUAL_ACTION_SCALE == expected_scales

@@ -46,7 +46,7 @@ from sim.env.env_config import (
     scale_actions,
     small_angle_rotation_matrix,
 )
-from sim.env.terrain_curriculum import apply_stage, apply_stair_stage, STAIR_STAGES, randomize_pillars
+from sim.env.terrain_curriculum import apply_stage, apply_stair_stage, STAIR_STAGES, randomize_pillars, submerge_pillars
 from sim.behaviors.active_head_scanner import ActiveHeadScanner
 from sim.behaviors.self_righting import FallClassifier, FallPredictor, SelfRightingController
 from sim.behaviors.nav_planner import LidarWaypointPlanner, NavPlannerConfig
@@ -262,7 +262,7 @@ class ParallelSimRunner:
         include_emotions: bool = False,
         enable_auto_recovery: bool = False,
         allow_teleport_assist: bool = False,
-        walk_min_z: float = 0.095,
+        walk_min_z: float = 0.140,
         friction_range: Tuple[float, float] = (1.1, 1.6),
         embed_phase_clock: Optional[bool] = None,
         randomize_pillars: bool = False,
@@ -580,7 +580,10 @@ class ParallelSimRunner:
         """Update terrain and obstacle curriculum stage."""
         prev_stage = getattr(self, "curriculum_stage", None)
         self.curriculum_stage = int(stage)
-        if self.terrain_mode == "stairs":
+        if self.terrain_mode == "flat":
+            apply_stage(self.model, 0)
+            submerge_pillars(self.model)
+        elif self.terrain_mode == "stairs":
             apply_stair_stage(self.model, self.curriculum_stage)
         else:
             apply_stage(self.model, self.curriculum_stage)
@@ -1508,7 +1511,7 @@ class ParallelSimRunner:
             weights=self.cfg.REWARD_WEIGHTS,
             d_min=reward_d_min,
             d_min_dot=reward_d_min_dot,
-            foot_z=foot_z,
+            foot_z=sole_clearance,
             foot_vel_xy=foot_vel_xy,
             foot_contact_forces=foot_contact_forces,
             root_x=root_x,
@@ -1558,9 +1561,9 @@ class ParallelSimRunner:
 
         is_sitting_legs = (joint_pos[:, 4] > 0.9) | (joint_pos[:, 7] > 0.9)
         walk_moving = is_walk & (self.episode_steps > 1) & (base_lin_vel_body[:, 0] >= 0.03) & (~is_sitting_legs)
-        configured_min_z = getattr(self, "walk_min_z", 0.095)
-        sit_collapse_z = np.where(is_walk & is_sitting_legs, 0.125, configured_min_z)
-        walk_z_thresh = np.where(walk_moving, min(0.085, configured_min_z), sit_collapse_z)
+        configured_min_z = getattr(self, "walk_min_z", 0.140)
+        sit_collapse_z = np.where(is_walk & is_sitting_legs, 0.160, configured_min_z)
+        walk_z_thresh = np.where(walk_moving, min(0.130, configured_min_z), sit_collapse_z)
         z_fall_threshold = np.where(
             is_lie,
             0.040,
@@ -1581,12 +1584,11 @@ class ParallelSimRunner:
 
         z_fallen = (root_z < z_fall_threshold)
 
-        # Stage 0 heading yaw termination in WALK mode (when straight walking is commanded)
-        yaw_fallen = np.zeros(self.num_envs, dtype=bool)
-        if self.curriculum_stage == 0:
-            straight_cmd = np.abs(self.commands[:, 2]) < 0.05
-            yaw_err = np.arctan2(np.sin(current_yaw - target_yaw), np.cos(current_yaw - target_yaw))
-            yaw_fallen = is_walk & straight_cmd & (np.abs(yaw_err) > 1.0)
+        # Heading yaw termination in WALK mode when straight walking is commanded (all stages)
+        straight_cmd = np.abs(self.commands[:, 2]) < 0.05
+        yaw_err = np.arctan2(np.sin(current_yaw - target_yaw), np.cos(current_yaw - target_yaw))
+        yaw_limit = 1.0 if (self.curriculum_stage == 0 or not self._has_active_obstacles()) else 1.35
+        yaw_fallen = is_walk & straight_cmd & (np.abs(yaw_err) > yaw_limit)
 
         fallen = z_fallen | tilt_fallen | yaw_fallen | diverged
 
@@ -1627,7 +1629,7 @@ class ParallelSimRunner:
                     if ctrl.state == SelfRightingController.DONE:
                         ctrl.reset()
 
-        fall_penalty = float(self.cfg.REWARD_WEIGHTS.get("fall_penalty", -5.0))
+        fall_penalty = float(self.cfg.REWARD_WEIGHTS.get("fall_penalty", -15.0))
         fall_penalty_vec = np.where(fallen, fall_penalty, 0.0).astype(np.float32)
         if np.any(fallen):
             rewards = (rewards + fall_penalty_vec).astype(np.float32)

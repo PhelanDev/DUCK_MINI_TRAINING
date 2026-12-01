@@ -865,6 +865,7 @@ def test_stage_promotion_best_ckpt_uses_rollout_stage_and_resets_baseline(monkey
     best_p = tmp_path / "stage_best.pt"
     res1 = ppo_mod.train_ppo(
         model_path="src/robot/cyberduck_v2.xml",
+        terrain_mode="hurdles",
         num_envs=2, rollout_steps=4, mini_batch_size=4, num_epochs=1,
         max_iterations=1, save_path=str(save_p), best_save_path=str(best_p), device="cpu", save_interval=1,
     )
@@ -879,6 +880,7 @@ def test_stage_promotion_best_ckpt_uses_rollout_stage_and_resets_baseline(monkey
     dist_per_iter["val"] = 0.7
     ppo_mod.train_ppo(
         model_path="src/robot/cyberduck_v2.xml",
+        terrain_mode="hurdles",
         num_envs=2, rollout_steps=4, mini_batch_size=4, num_epochs=1,
         max_iterations=1, resume=True, save_path=str(save_p), best_save_path=str(best_p), device="cpu", save_interval=1,
     )
@@ -990,6 +992,7 @@ def test_stage_promotion_caps_learning_rate_to_base_lr(monkeypatch, tmp_path):
     save_p = tmp_path / "lr_cap_ppo.pt"
     res = ppo_mod.train_ppo(
         model_path="src/robot/cyberduck_v2.xml",
+        terrain_mode="hurdles",
         num_envs=2, rollout_steps=4, mini_batch_size=4, num_epochs=1,
         max_iterations=1, learning_rate=2e-4, target_kl=0.015,
         save_path=str(save_p), device="cpu",
@@ -1774,4 +1777,39 @@ def test_running_mean_std_clip_zero_roundtrip_and_negative_rejected(tmp_path):
     assert res["success"] is True
     resumed = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     assert resumed["obs_rms"]["clip"] == 0.0
+
+
+def test_train_ppo_defaults_to_stairs_and_forwards_delay_to_eval_runner(monkeypatch, tmp_path):
+    """Verify train_ppo defaults to stairs (no blind pillars) and matches max_action_delay in eval_runner."""
+    import inspect
+    import tools.train.train_ppo as ppo_mod
+
+    assert inspect.signature(ppo_mod.train_ppo).parameters["terrain_mode"].default == "stairs"
+
+    created_delays = []
+    orig_runner = ppo_mod.ParallelSimRunner
+
+    class _DelaySpyRunner(orig_runner):
+        def __init__(self, *args, **kwargs):
+            created_delays.append((kwargs.get("num_envs"), kwargs.get("max_action_delay_steps", 0), kwargs.get("terrain_mode")))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(ppo_mod, "ParallelSimRunner", _DelaySpyRunner)
+    save_p = tmp_path / "delay_ppo.pt"
+    res = ppo_mod.train_ppo(
+        num_envs=2,
+        rollout_steps=4,
+        mini_batch_size=4,
+        max_iterations=1,
+        num_epochs=1,
+        max_action_delay=2,
+        save_path=save_p,
+        best_save_path=tmp_path / "delay_best.pt",
+        device="cpu",
+        verbose=False,
+    )
+    assert (2, 2, "stairs") in created_delays
+    assert (1, 2, "stairs") in created_delays
+    assert res["metrics"]["evaluation_protocol"]["max_action_delay"] == 2
+
 

@@ -424,7 +424,7 @@ def get_robot_state(model: Any, data: Any) -> Dict[str, Any]:
     grav_z = 2.0 * (x * x + y * y) - 1.0
 
     is_stable = bool(
-        root_pos[2] >= 0.080
+        root_pos[2] >= 0.130
         and grav_z < -0.81915
         and np.all(np.isfinite(data.qpos))
         and np.all(np.isfinite(data.qvel))
@@ -1107,7 +1107,7 @@ def run_interactive_viewer(
         )
         print(f"  Tổng bước chạy      : {metrics['completed_steps']}")
         print(f"  Thời gian mô phỏng  : {metrics['sim_time']:.2f} s")
-        print(f"  Độ cao thân cuối    : {metrics['final_root_z']:.4f} m (mức chuẩn ~0.17m)")
+        print(f"  Độ cao thân cuối    : {metrics['final_root_z']:.4f} m (mức chuẩn ~0.20m)")
         print(f"  Độ vững vật lý      : {'ĐẠT (Thăng bằng)' if metrics['is_stable'] else 'KHÔNG ĐẠT'}")
         print(f"  Lực tiếp xúc sàn    : Chân trái = {metrics['left_touch']:.2f} N, Chân phải = {metrics['right_touch']:.2f} N")
 

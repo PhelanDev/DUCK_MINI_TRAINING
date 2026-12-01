@@ -268,8 +268,19 @@ def next_stage(
         return stage, 0
 
 
-# Backward compatibility aliases for training/interactive scripts
-apply_stair_stage = apply_stage
+def submerge_pillars(model: mujoco.MjModel) -> None:
+    """Submerge all slalom pillars below the floor so blind 37D walking stays unobstructed."""
+    for name in _BASE_PILLAR_POS:
+        gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
+        if gid != -1:
+            model.geom_pos[gid, 2] = -0.50
+
+
+# Backward compatibility alias / stair-only stage applicator (hides slalom pillars)
+def apply_stair_stage(model: mujoco.MjModel, stage: int) -> None:
+    """Apply stair curriculum elevation while submerging slalom pillars below floor."""
+    apply_stage(model, stage)
+    submerge_pillars(model)
 
 
 def next_stair_stage(

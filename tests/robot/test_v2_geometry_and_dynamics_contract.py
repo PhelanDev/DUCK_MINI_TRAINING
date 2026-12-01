@@ -93,7 +93,7 @@ def test_v2_cad_synced_geometry_fdm_mass_and_mg996r_torque_headroom():
 
         # 2. Single-leg weight-shifted stance hold (slew smoothly into left-foot load, then hold statically)
         runner.reset_env(0)
-        stance_act = np.array([[0.0, 0.0, 0.45, 0.0, 0.0, 0.45, -0.55, 0.80]], dtype=np.float32)
+        stance_act = np.array([[0.0, 0.0, 0.30, 0.0, 0.0, 0.30, -0.45, 0.62]], dtype=np.float32)
         for step_idx in range(1, 41):
             runner.step((step_idx / 40.0) * stance_act)
         for _ in range(50):

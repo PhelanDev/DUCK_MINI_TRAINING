@@ -205,10 +205,11 @@ def test_speed_gradient_reward_gain_doubles():
 
 
 def test_cyberduck_foot_clearance_target_matches_8cm_leg():
-    """Verify target_foot_height in default config matches 8cm leg geometry (0.015m) and eliminates clearance penalty at apex."""
+    """Verify target_foot_height and foot_clearance match MG996R sole clearance (0.022m) and eliminate penalty at apex."""
     cfg = MicroDuck8DoFConfig()
     assert "target_foot_height" in cfg.REWARD_WEIGHTS
-    assert cfg.REWARD_WEIGHTS["target_foot_height"] == pytest.approx(0.015)
+    assert cfg.REWARD_WEIGHTS["target_foot_height"] == pytest.approx(0.022)
+    assert cfg.REWARD_WEIGHTS["foot_clearance"] == pytest.approx(400.0)
 
     base_inputs = {
         "base_lin_vel": np.array([0.20, 0.0, 0.0], dtype=np.float32),
@@ -226,8 +227,8 @@ def test_cyberduck_foot_clearance_target_matches_8cm_leg():
     foot_vel_xy = np.array([[0.30, 0.0], [0.0, 0.0]], dtype=np.float32)
     foot_contact_forces = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 5.0]], dtype=np.float32)
 
-    # 1. Apex swing at target height 0.015m receives zero clearance penalty with default weights
-    foot_z_apex = np.array([0.015, 0.0], dtype=np.float32)
+    # 1. Apex swing at target height 0.022m receives zero clearance penalty with default weights
+    foot_z_apex = np.array([0.022, 0.0], dtype=np.float32)
     res_apex = compute_rewards(
         **base_inputs,
         foot_z=foot_z_apex,
@@ -236,8 +237,8 @@ def test_cyberduck_foot_clearance_target_matches_8cm_leg():
     )
     assert res_apex["foot_clearance"] == pytest.approx(0.0, abs=1e-6)
 
-    # 2. Dragging swing at low height 0.006m receives strictly negative clearance penalty
-    foot_z_low = np.array([0.006, 0.0], dtype=np.float32)
+    # 2. Dragging swing at low height 0.004m receives strictly negative clearance penalty
+    foot_z_low = np.array([0.004, 0.0], dtype=np.float32)
     res_low = compute_rewards(
         **base_inputs,
         foot_z=foot_z_low,

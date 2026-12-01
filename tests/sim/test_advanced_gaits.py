@@ -212,7 +212,7 @@ def test_advanced_behavior_controller_persists_failed_locked_until_explicit_rese
     # Explicit reset unlocks and returns to nominal gait when upright
     ctrl.reset_recovery()
     assert ctrl.recovery_ctrl.state == RecoveryState.IDLE
-    upright_targets, recovering = ctrl.step(0.02, DEFAULT_NOMINAL_QPOS.copy(), 0.128, np.array([0.0, 0.0, -1.0], dtype=np.float32))
+    upright_targets, recovering = ctrl.step(0.02, DEFAULT_NOMINAL_QPOS.copy(), 0.202, np.array([0.0, 0.0, -1.0], dtype=np.float32))
     assert recovering is False
     assert ctrl.recovery_ctrl.state == RecoveryState.IDLE
 

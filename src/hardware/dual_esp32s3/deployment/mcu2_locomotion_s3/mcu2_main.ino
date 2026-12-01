@@ -43,7 +43,7 @@ const uint8_t SERVO_PINS[8] = {6, 7, 8, 9, 10, 11, 12, 13};
 const float JOINT_MIN_LIMITS[8] = {-1.57f, -0.52f, -0.44f, -0.87f, 0.00f, -0.44f, -0.87f, 0.00f};
 const float JOINT_MAX_LIMITS[8] = { 1.57f,  0.78f,  0.44f,  0.87f, 1.48f,  0.44f,  0.87f, 1.48f};
 const float JOINT_NOMINAL_POS[8] = { 0.00f,  0.00f,  0.00f, -0.15f, 0.15f,  0.00f, -0.15f, 0.15f};
-const float JOINT_ACTION_SCALE[8] = {0.15f, 0.15f, 0.25f, 0.45f, 0.50f, 0.25f, 0.45f, 0.50f};
+const float JOINT_ACTION_SCALE[8] = {0.15f, 0.15f, 0.38f, 0.55f, 0.65f, 0.38f, 0.55f, 0.65f};
 
 // MG996R Safety Constraints
 #define MAX_VELOCITY_RAD_S 6.0f     // ~344 deg/s max angular velocity

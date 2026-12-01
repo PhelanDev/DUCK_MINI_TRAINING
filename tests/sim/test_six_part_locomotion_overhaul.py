@@ -220,15 +220,15 @@ class TestWalkJointLimitsAndClamping:
         """WALK_JOINT_LIMITS must be shape (8, 2) with tighter bounds than full JOINT_LIMITS."""
         cfg = MicroDuck8DoFConfig()
         assert WALK_JOINT_LIMITS.shape == (8, 2)
-        # Left hip roll [-0.25, 0.25]
-        assert WALK_JOINT_LIMITS[2, 0] == -0.25
-        assert WALK_JOINT_LIMITS[2, 1] == 0.25
-        # Left hip pitch [-0.50, 0.50]
-        assert WALK_JOINT_LIMITS[3, 0] == -0.50
-        assert WALK_JOINT_LIMITS[3, 1] == 0.50
-        # Left knee pitch [0.0, 0.85]
-        assert WALK_JOINT_LIMITS[4, 0] == 0.0
-        assert WALK_JOINT_LIMITS[4, 1] == 0.85
+        # Left hip roll [-0.38, 0.38]
+        assert WALK_JOINT_LIMITS[2, 0] == pytest.approx(-0.38)
+        assert WALK_JOINT_LIMITS[2, 1] == pytest.approx(0.38)
+        # Left hip pitch [-0.70, 0.50]
+        assert WALK_JOINT_LIMITS[3, 0] == pytest.approx(-0.70)
+        assert WALK_JOINT_LIMITS[3, 1] == pytest.approx(0.50)
+        # Left knee pitch [0.0, 0.90]
+        assert WALK_JOINT_LIMITS[4, 0] == pytest.approx(0.0)
+        assert WALK_JOINT_LIMITS[4, 1] == pytest.approx(0.90)
 
     def test_scale_actions_with_walk_clamp(self):
         """scale_actions with walk_clamp=True must clamp to walk limits, while False uses full limits."""
@@ -244,9 +244,9 @@ class TestWalkJointLimitsAndClamping:
         # Walk clamped limits
         scaled_walk_max = scale_actions(actions_max, walk_clamp=True)
         scaled_walk_min = scale_actions(actions_min, walk_clamp=True)
-        assert scaled_walk_max[4] == pytest.approx(0.85)  # knee walk clamped limit
+        assert scaled_walk_max[4] == pytest.approx(0.90)  # knee walk clamped limit
         assert scaled_walk_max[3] == pytest.approx(0.50)  # hip pitch walk clamped limit
-        assert scaled_walk_min[3] == pytest.approx(-0.50)
+        assert scaled_walk_min[3] == pytest.approx(-0.70)
 
 
 class TestPart3AntiCheatingRewards:

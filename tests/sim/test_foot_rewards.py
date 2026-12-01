@@ -124,3 +124,58 @@ def test_parallel_sim_extracts_foot_dynamics():
     for info in infos:
         assert "rew_foot_clearance" in info
         assert "pen_stumble" in info
+
+
+def test_mg996r_sole_clearance_and_reference_gait_contract():
+    """Verify MG996R foot clearance uses sole_clearance (not body-origin z) and gait targets lift flat."""
+    import mujoco
+    from robot.robot_spec import MODEL_PATH
+    from sim.env.env_config import MicroDuck8DoFConfig, compute_reference_gait_targets
+    from sim.env.run_parallel_sim import ParallelSimRunner
+    from sim.env.symmetry import mirror_actions_8
+
+    cfg = MicroDuck8DoFConfig()
+    assert cfg.REWARD_WEIGHTS["target_foot_height"] == pytest.approx(0.022)
+    assert cfg.REWARD_WEIGHTS["foot_clearance"] == pytest.approx(400.0)
+    assert cfg.REWARD_WEIGHTS["fall_penalty"] == pytest.approx(-15.0)
+    assert cfg.RESIDUAL_ACTION_SCALE["left_hip_roll"] == pytest.approx(0.38)
+    assert cfg.RESIDUAL_ACTION_SCALE["left_hip_pitch"] == pytest.approx(0.55)
+    assert cfg.RESIDUAL_ACTION_SCALE["left_knee_pitch"] == pytest.approx(0.65)
+
+    # Reference gait keeps swing foot level (hip_pitch + knee_pitch offset = 0) and is sagittal-symmetric
+    q_apex = compute_reference_gait_targets(1.0, 0.0)
+    assert q_apex[4] >= 0.50  # 0.15 + >=0.35 knee lift
+    assert q_apex[3] + q_apex[4] == pytest.approx(0.0, abs=1e-5)
+    np.testing.assert_allclose(mirror_actions_8(q_apex), compute_reference_gait_targets(-1.0, 0.0), atol=1e-6)
+
+    # Kinematics in planted stance-sole frame lift swing sole > 20mm (clears 8mm gate and 12mm stairs)
+    model = mujoco.MjModel.from_xml_path(str(MODEL_PATH))
+    data = mujoco.MjData(model)
+    l_gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "left_sole_geom")
+    r_gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "right_sole_geom")
+    data.qpos[7:15] = q_apex
+    mujoco.mj_forward(model, data)
+    signs = np.array([[sx, sy, -1.0] for sx in (-1.0, 1.0) for sy in (-1.0, 1.0)], dtype=np.float64)
+    r_mat = data.geom_xmat[r_gid].reshape(3, 3)
+    l_corners = data.geom_xpos[l_gid] + (data.geom_xmat[l_gid].reshape(3, 3) @ (signs * model.geom_size[l_gid]).T).T
+    r_corners = data.geom_xpos[r_gid] + (r_mat @ (signs * model.geom_size[r_gid]).T).T
+    l_min_stance = float(np.min((r_mat.T @ (l_corners - data.geom_xpos[r_gid]).T)[2]))
+    r_min_stance = float(np.min((r_mat.T @ (r_corners - data.geom_xpos[r_gid]).T)[2]))
+    assert (l_min_stance - r_min_stance) > 0.020
+
+    # ParallelSimRunner passes sole_clearance (not body xpos[2] = 0.010m) into foot_clearance
+    runner = ParallelSimRunner(model_path=MODEL_PATH, num_envs=1, terrain_mode="flat", decimation=1)
+    try:
+        runner.reset()
+        # Synthetic swing with left foot lifted 0.022m sole clearance above floor
+        runner._extract_foot_dynamics = lambda: (
+            np.array([[0.032, 0.010]], dtype=np.float32),
+            np.array([[[0.25, 0.0], [0.0, 0.0]]], dtype=np.float32),
+            np.array([[[0.0, 0.0, 0.0], [0.0, 0.0, 6.0]]], dtype=np.float32),
+        )
+        runner._compute_sole_clearance = lambda: np.array([[0.022, 0.0]], dtype=np.float32)
+        _, _, _, infos = runner.step(np.zeros((1, 8), dtype=np.float32))
+        assert infos[0]["reward_components"]["foot_clearance"] == pytest.approx(0.0, abs=1e-6)
+    finally:
+        runner.close()
+

@@ -27,7 +27,7 @@ class IsaacContractSpec:
     gait_period: float = 0.8
     max_episode_steps: int = 500
     base_height_m: float = BASE_HEIGHT_M
-    walk_min_z: float = 0.095
+    walk_min_z: float = 0.140
     contact_force_threshold_n: float = 0.1
     kp: float = KP_NM_PER_RAD
     kd: float = KD_NM_S_PER_RAD
@@ -109,14 +109,14 @@ def pack_critic_obs_48(
 def compute_terminations_torch(
     root_z: torch.Tensor, proj_grav_z: torch.Tensor, joint_pos: torch.Tensor, base_lin_vel_x: torch.Tensor,
     episode_steps: torch.Tensor, tilt_exceed_count: torch.Tensor,
-    max_episode_steps: int = 500, walk_min_z: float = 0.095, finite_mask: Optional[torch.Tensor] = None,
+    max_episode_steps: int = 500, walk_min_z: float = 0.140, finite_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     finite = torch.isfinite(root_z) & torch.isfinite(proj_grav_z) & torch.isfinite(joint_pos).all(dim=-1) & torch.isfinite(base_lin_vel_x)
     if finite_mask is not None:
         finite = finite & finite_mask
     sitting_legs = (joint_pos[:, 4] > 0.9) | (joint_pos[:, 7] > 0.9)
     walk_moving = (episode_steps > 1) & (base_lin_vel_x >= 0.03) & (~sitting_legs)
-    z_thresh = torch.where(walk_moving, torch.full_like(root_z, min(0.085, float(walk_min_z))), torch.where(sitting_legs, torch.full_like(root_z, 0.125), torch.full_like(root_z, float(walk_min_z))))
+    z_thresh = torch.where(walk_moving, torch.full_like(root_z, min(0.130, float(walk_min_z))), torch.where(sitting_legs, torch.full_like(root_z, 0.160), torch.full_like(root_z, float(walk_min_z))))
     exceeding_tilt = (proj_grav_z > -0.707) & finite
     new_tilt_count = torch.where(exceeding_tilt, tilt_exceed_count + 1, torch.zeros_like(tilt_exceed_count))
     tilt_fallen = exceeding_tilt & ((proj_grav_z > -0.50) | (episode_steps <= 1) | (new_tilt_count >= 2))
@@ -165,7 +165,7 @@ def compute_locomotion_rewards_torch(
     sync = (1.0 - (foot_contact_binary[:, 0] - (clock_sin < 0.0).to(dt)).abs()) + (1.0 - (foot_contact_binary[:, 1] - (clock_sin >= 0.0).to(dt)).abs())
     gait_gate = ((vx > 0.02) & is_moving_cmd).to(dt) * (1.0 - is_double_dwell.to(dt)) * ((foot_contact_binary.sum(dim=-1)) > 0.0).to(dt)
     l_lift, r_lift = torch.clamp(clock_sin, min=0.0), torch.clamp(-clock_sin, min=0.0)
-    ref_legs = torch.stack((-0.06 * clock_sin, -0.15 - 0.03 * l_lift + 0.07 * clock_cos, 0.15 + 0.06 * l_lift, -0.06 * clock_sin, -0.15 - 0.03 * r_lift - 0.07 * clock_cos, 0.15 + 0.06 * r_lift), dim=-1)
+    ref_legs = torch.stack((0.09 * l_lift + 0.18 * r_lift, -0.15 - 0.38 * l_lift + 0.12 * clock_cos, 0.15 + 0.38 * l_lift, -0.18 * l_lift - 0.09 * r_lift, -0.15 - 0.38 * r_lift - 0.12 * clock_cos, 0.15 + 0.38 * r_lift), dim=-1)
     r_imit = torch.exp(-(joint_pos[:, 2:8] - ref_legs).square().sum(dim=-1) / 0.15)
 
     terms: Dict[str, torch.Tensor] = {
@@ -190,6 +190,6 @@ def compute_locomotion_rewards_torch(
         "gait_sync": float(w.get("gait_sync", 1.2)) * sync * gait_gate,
         "gait_imitation": float(w.get("gait_imitation", 0.6)) * r_imit * gait_gate,
         "forward_progress": torch.where(active_walk, float(w.get("forward_progress", 40.0)) * eff_dx, 0.0),
-        "fall_penalty": torch.where(fallen, float(w.get("fall_penalty", -5.0)), 0.0),
+        "fall_penalty": torch.where(fallen, float(w.get("fall_penalty", -15.0)), 0.0),
     }
     return sum(terms.values()), terms
