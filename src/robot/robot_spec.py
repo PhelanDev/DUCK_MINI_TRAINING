@@ -10,6 +10,7 @@ MODEL_NAME = "cyberduck_v2.xml"
 MJCF_MODEL_NAME = "cyberduck_v2_pro"
 ROBOT_ONLY_MJCF_PATH = Path(__file__).resolve().with_name("cyberduck_v2_robot.xml")
 URDF_PATH = Path(__file__).resolve().with_name("cyberduck_v2.urdf")
+ISAAC_URDF_PATH = Path(__file__).resolve().with_name("cyberduck_v2_isaac.urdf")
 CHECKPOINT_PREFIX = "cyberduck_v2"
 DEFAULT_ONNX_PATH = REPO_ROOT / "models" / "cyberduck_v2_policy.onnx"
 SERVO_MODEL = "MG996R"

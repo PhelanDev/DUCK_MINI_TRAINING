@@ -5,7 +5,15 @@ import xml.etree.ElementTree as ET
 import mujoco
 import numpy as np
 
-from robot.robot_spec import MODEL_PATH, ROBOT_ONLY_MJCF_PATH, URDF_PATH
+from robot.robot_spec import (
+    EXPECTED_JOINTS,
+    ISAAC_URDF_PATH,
+    JOINT_ORDER,
+    MODEL_PATH,
+    ROBOT_ONLY_MJCF_PATH,
+    TOTAL_MASS_KG,
+    URDF_PATH,
+)
 from tools.robot.build_robot_only_mjcf import build_robot_only_mjcf
 from tools.robot import export_v2_urdf as urdf_exporter
 
@@ -69,3 +77,74 @@ def test_urdf_is_fresh_and_uses_existing_visual_meshes(tmp_path, monkeypatch):
     assert urdf.findall("link/collision/geometry/mesh") == []
     assert urdf.find("joint[@type='floating']/child").get("link") == "trunk_base"
     assert len(urdf.findall("joint[@type='revolute']")) == 8
+
+
+def test_isaac_urdf_is_fresh_floating_root_and_matches_canonical_dynamics(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    robot = build_robot_only_mjcf(output=tmp_path / "robot.xml")
+    monkeypatch.setattr(urdf_exporter, "build_robot_only_mjcf", lambda: robot)
+    generated = urdf_exporter.export_v2_isaac_urdf(output=tmp_path / "robot_isaac.urdf")
+    assert ISAAC_URDF_PATH.is_file(), "Missing generated Isaac URDF asset"
+    assert generated.read_bytes() == ISAAC_URDF_PATH.read_bytes(), (
+        "Regenerate src/robot/cyberduck_v2_isaac.urdf after editing the canonical MJCF"
+    )
+
+    urdf = ET.parse(generated).getroot()
+    assert urdf.tag == "robot"
+    assert urdf.get("name") == "cyberduck_v2"
+    assert urdf.find("mujoco") is None
+    assert urdf.find("link[@name='world']") is None
+    assert urdf.findall("joint[@type='floating']") == []
+
+    links = urdf.findall("link")
+    expected_links = [
+        "trunk_base", "neck", "head",
+        "left_hip", "left_thigh", "left_shin", "left_foot",
+        "right_hip", "right_thigh", "right_shin", "right_foot",
+    ]
+    assert [el.get("name") for el in links] == expected_links
+    assert links[0].get("name") == "trunk_base"
+
+    revolutes = urdf.findall("joint[@type='revolute']")
+    assert [j.get("name") for j in revolutes] == list(JOINT_ORDER)
+    for j in revolutes:
+        spec = EXPECTED_JOINTS[j.get("name")]
+        axis = [float(x) for x in j.find("axis").get("xyz").split()]
+        assert tuple(axis) == spec["axis"]
+        lim = j.find("limit")
+        assert float(lim.get("lower")) == spec["lower"]
+        assert float(lim.get("upper")) == spec["upper"]
+        assert float(lim.get("effort")) == 1.0
+        assert float(lim.get("velocity")) == 6.0
+        dyn = j.find("dynamics")
+        assert float(dyn.get("damping")) == 0.25
+        assert float(dyn.get("friction")) == 0.008
+
+    fixed = urdf.findall("joint[@type='fixed']")
+    assert [j.get("name") for j in fixed] == ["left_foot_fixed", "right_foot_fixed"]
+
+    mjcf_root = ET.parse(ROBOT_ONLY_MJCF_PATH).getroot()
+    mjcf_bodies = {b.get("name"): b for b in mjcf_root.iter("body")}
+    total_mass = 0.0
+    for link in links:
+        name = link.get("name")
+        inertial = link.find("inertial")
+        assert inertial is not None
+        mass_val = float(inertial.find("mass").get("value"))
+        total_mass += mass_val
+        mjcf_in = mjcf_bodies[name].find("inertial")
+        assert mass_val == float(mjcf_in.get("mass"))
+        xyz = [float(v) for v in inertial.find("origin").get("xyz").split()]
+        mjcf_xyz = [float(v) for v in mjcf_in.get("pos").split()]
+        np.testing.assert_allclose(xyz, mjcf_xyz, atol=1e-9, rtol=0)
+        inertia = inertial.find("inertia")
+        urdf_diag = [float(inertia.get(k)) for k in ("ixx", "iyy", "izz")]
+        mjcf_diag = [float(v) for v in mjcf_in.get("diaginertia").split()]
+        np.testing.assert_allclose(urdf_diag, mjcf_diag, atol=1e-9, rtol=0)
+
+    assert np.isclose(total_mass, TOTAL_MASS_KG, atol=1e-6)
+    visual_meshes = urdf.findall("link/visual/geometry/mesh")
+    assert visual_meshes
+    for mesh in visual_meshes:
+        assert (ISAAC_URDF_PATH.parent / mesh.get("filename")).is_file()
+    assert urdf.findall("link/collision/geometry/mesh") == []

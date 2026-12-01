@@ -1,5 +1,6 @@
 """Export a URDF view of the canonical V2 MJCF articulation."""
 
+import argparse
 import math
 import sys
 import xml.etree.ElementTree as ET
@@ -12,6 +13,7 @@ if str(REPO_ROOT) not in sys.path:
 from robot.robot_spec import (  # noqa: E402
     BASE_HEIGHT_M,
     EXPECTED_JOINTS,
+    ISAAC_URDF_PATH,
     ROBOT_ONLY_MJCF_PATH,
     URDF_PATH,
 )
@@ -206,7 +208,7 @@ def _add_body(robot, parent_body, parent_link, meshes, materials):
         _add_body(robot, body, body.get("name"), meshes, materials)
 
 
-def export_v2_urdf(output: Path = URDF_PATH) -> Path:
+def export_v2_urdf(output: Path = URDF_PATH, *, for_isaac: bool = False) -> Path:
     mjcf_path = build_robot_only_mjcf()
     root = ET.parse(mjcf_path).getroot()
     asset = root.find("asset")
@@ -218,14 +220,22 @@ def export_v2_urdf(output: Path = URDF_PATH) -> Path:
     }
 
     robot = ET.Element("robot", name="cyberduck_v2")
-    robot.append(ET.Comment("Generated from cyberduck_v2.xml; edit the MJCF source and regenerate."))
-    mujoco_settings = ET.SubElement(robot, "mujoco")
-    ET.SubElement(mujoco_settings, "compiler", fusestatic="false", discardvisual="false")
-    ET.SubElement(robot, "link", name="world")
-    freejoint = ET.SubElement(robot, "joint", name="trunk_freejoint", type="floating")
-    ET.SubElement(freejoint, "parent", link="world")
-    ET.SubElement(freejoint, "child", link="trunk_base")
-    ET.SubElement(freejoint, "origin", xyz=f"0 0 {BASE_HEIGHT_M:.12g}", rpy="0 0 0")
+    if for_isaac:
+        robot.append(
+            ET.Comment(
+                "Generated from cyberduck_v2.xml for Isaac Sim/Lab "
+                "(fix_base=False, merge_fixed_joints=False, armature=0.005, kp=13.5, kd=0.9, effort=1.0)."
+            )
+        )
+    else:
+        robot.append(ET.Comment("Generated from cyberduck_v2.xml; edit the MJCF source and regenerate."))
+        mujoco_settings = ET.SubElement(robot, "mujoco")
+        ET.SubElement(mujoco_settings, "compiler", fusestatic="false", discardvisual="false")
+        ET.SubElement(robot, "link", name="world")
+        freejoint = ET.SubElement(robot, "joint", name="trunk_freejoint", type="floating")
+        ET.SubElement(freejoint, "parent", link="world")
+        ET.SubElement(freejoint, "child", link="trunk_base")
+        ET.SubElement(freejoint, "origin", xyz=f"0 0 {BASE_HEIGHT_M:.12g}", rpy="0 0 0")
     for name, material in materials.items():
         ET.SubElement(robot, "material", name=name).append(
             ET.Element("color", rgba=material.get("rgba"))
@@ -242,5 +252,19 @@ def export_v2_urdf(output: Path = URDF_PATH) -> Path:
     return output
 
 
+def export_v2_isaac_urdf(output: Path = ISAAC_URDF_PATH) -> Path:
+    return export_v2_urdf(output=output, for_isaac=True)
+
+
 if __name__ == "__main__":
-    print(export_v2_urdf())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--isaac", action="store_true", help="Export Isaac floating-root URDF only")
+    parser.add_argument("--all", action="store_true", help="Export both MuJoCo URDF and Isaac URDF")
+    args = parser.parse_args()
+    if args.all:
+        print(export_v2_urdf())
+        print(export_v2_isaac_urdf())
+    elif args.isaac:
+        print(export_v2_isaac_urdf())
+    else:
+        print(export_v2_urdf())

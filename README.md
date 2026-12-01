@@ -145,7 +145,7 @@ python -m pytest tests/robot tests/sim tests/hardware -q -p no:cacheprovider
 
 ## Isaac Lab migration
 
-Notes for importing the robot into Isaac Sim or Isaac Lab are in [docs/isaac_v2_migration.md](docs/isaac_v2_migration.md). The derived `src/robot/cyberduck_v2_robot.xml` and `src/robot/cyberduck_v2.urdf` files sit next to `src/robot/meshes/` for articulation and inertial import checks. The current development machine runs CPU-only PyTorch, does not have Isaac installed, and has no USD export or cross-solver parity run yet.
+Notes for importing and training the robot in Isaac Sim or Isaac Lab are in [docs/isaac_v2_migration.md](docs/isaac_v2_migration.md). Alongside `src/robot/cyberduck_v2_robot.xml` and `src/robot/cyberduck_v2.urdf`, the repository now includes a floating-root `src/robot/cyberduck_v2_isaac.urdf`, the `src/sim/isaac/` 37D/48D `DirectRLEnv` + RSL-RL checkpoint bridge package, and `src/tools/train/train_isaac.py` (`--verify-asset`). The current development machine runs CPU-only PyTorch, does not have Isaac installed, and has no USD export or live PhysX solver run yet.
 
 ## Current status
 

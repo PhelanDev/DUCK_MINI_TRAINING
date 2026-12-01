@@ -1,143 +1,87 @@
-# Đưa CyberDuck V2 vào Isaac
+# Đưa CyberDuck V2 vào Isaac Sim / Isaac Lab
 
-## Kết luận hiện tại
+## Trạng thái sẵn sàng hiện tại
 
-V2 có đủ thành phần để bắt đầu **nhập asset và kiểm tra vật lý**: mesh hiển thị,
-collision đơn giản, cây khớp, inertial từng link và floating base. Chưa có kết quả
-import USD hoặc chạy Isaac trong repository. Không coi việc MuJoCo chạy được là
-bằng chứng solver của Isaac đã khớp.
+Dự án đã có đầy đủ tài sản và mã nguồn khung để đưa CyberDuck V2 sang huấn luyện trên GPU bằng Isaac Lab theo đúng hợp đồng 37D/48D mới nhất:
 
-Phần cứng chốt **8 servo MG996R**. Khung skeleton hiện dùng kích thước concept
-micro-servo 23 × 12 × 22 mm; chưa phải khung gá MG996R để chế tạo. Vì thay servo
-có thể buộc đổi chiều dài chân, vị trí khớp và phân bố khối lượng, cần chốt cơ khí
-trước đợt training phục vụ robot thật. Có thể thử nghiệm pipeline Isaac bằng V2
-hiện tại, nhưng policy đó chỉ ứng với hình học và inertial đang mô phỏng.
+- **URDF chuẩn Isaac floating-base:** `src/robot/cyberduck_v2_isaac.urdf` đã bỏ `<link name="world" />`, bỏ `<joint type="floating">` và giữ gốc `trunk_base` với 11 links, 8 khớp revolute và 2 khớp fixed ở bàn chân (`left_foot_fixed`, `right_foot_fixed`).
+- **Tích hợp Isaac Lab DirectRLEnv:** `src/sim/isaac/` gồm `contract.py` (toán học PyTorch thuần đã đối soát trực tiếp với runner MuJoCo), `robot_cfg.py`, `direct_env.py` (`CyberDuckV2Env` / `CyberDuckV2EnvCfg`), và `checkpoint_bridge.py` (chuyển đổi checkpoint RSL-RL / Isaac Lab về đúng schema V2 để xuất ONNX và C-header ESP32-S3).
+- **Script huấn luyện & kiểm định:** `src/tools/train/train_isaac.py` hỗ trợ kiểm tra asset offline (`--verify-asset`), chuyển checkpoint RSL-RL (`--convert-rsl-rl`), và chạy Asymmetric PPO trên GPU khi có `isaaclab`.
 
-## Nguồn dữ liệu duy nhất
+Máy phát triển hiện tại chạy PyTorch bản CPU (`cuda: False`) và chưa cài `isaaclab`, `isaacsim` hay WSL, nên chưa có bước xuất `.usd` hay chạy kiểm chứng chéo solver PhysX trên GPU thực tế.
 
-| File | Vai trò |
+> **Lưu ý về khối lượng CAD đang sửa dở:** Bộ MJCF/URDF chuẩn trong `src/robot/` đang đồng bộ theo bản CAD ngày 25/11 (`1.262628 kg`, 60% infill). Nếu sau này chốt các thay đổi CAD mới trong `src/cad/` (hiện `artifacts/cad/verification.json` ghi nhận cấu hình `rpi5` nặng `1.425 kg` ở 68% infill và `release_ready: false`), hãy xuất lại inertial qua `src/tools/cad/export_mjcf_inertials.py`, cập nhật `src/robot/cyberduck_v2.xml` rồi chạy lại bộ sinh asset trước khi train dài hạn.
+
+## Tài sản nguồn và module liên quan
+
+| Thành phần | Vai trò |
 | --- | --- |
-| `src/robot/cyberduck_v2.xml` | Nguồn MJCF chính, có robot, sàn và địa hình |
-| `src/robot/robot_spec.py` | Danh tính, thứ tự khớp và thông số V2 dùng chung |
-| `src/robot/cyberduck_v2_robot.xml` | MJCF robot riêng, bỏ sàn/địa hình/đèn |
-| `src/robot/cyberduck_v2.urdf` | Asset dẫn xuất để thử URDF importer |
-| `src/robot/meshes/` | Mesh hiển thị theo từng link |
-| `docs/archive/v1/` | Tài sản lịch sử; không dùng cho training hoặc làm fallback |
+| `src/robot/cyberduck_v2.xml` | Nguồn MJCF chính (cảnh + sàn + địa hình) |
+| `src/robot/robot_spec.py` | Danh tính, thứ tự khớp, giới hạn và thông số V2 dùng chung |
+| `src/robot/cyberduck_v2_robot.xml` | MJCF chỉ gồm robot (bỏ sàn, chướng ngại vật, đèn) |
+| `src/robot/cyberduck_v2.urdf` | URDF có `world` + `floating` joint để MuJoCo kiểm tra parity |
+| `src/robot/cyberduck_v2_isaac.urdf` | URDF gốc `trunk_base` dành riêng cho Isaac Sim / Isaac Lab |
+| `src/robot/meshes/` | Visual mesh STL theo từng link |
+| `src/sim/isaac/contract.py` | Vector observation 37D/48D, PD torque, rate limit, termination, reward |
+| `src/sim/isaac/robot_cfg.py` | Cấu hình `UrdfFileCfg` và `ImplicitActuatorCfg` chống kẹt khớp và chống PD kép |
+| `src/sim/isaac/direct_env.py` | Môi trường `CyberDuckV2Env` (`DirectRLEnv`) và `CyberDuckV2EnvCfg` |
+| `src/sim/isaac/checkpoint_bridge.py` | Đóng gói và chuyển đổi checkpoint sang schema V2 cho `export_policy.py` |
+| `src/tools/train/train_isaac.py` | CLI kiểm tra asset, convert RSL-RL và train Asymmetric PPO GPU |
 
-Giữ nguyên vị trí hai file dẫn xuất cạnh thư mục `meshes/` để đường dẫn mesh
-tiếp tục đúng. OBJ assembly dùng để xem hình; nhập toàn bộ OBJ thành một rigid
-body sẽ làm mất cấu trúc 8 khớp.
+> **Cảnh báo về mesh STL:** Các tệp STL trong `src/robot/meshes/` hiện vẫn là visual mesh đời micro-servo cũ (ví dụ `cyber_foot_left.stl` dài `50 mm` trong khi collider `left_sole_geom` là `82 x 46 x 12 mm`). Chỉ dùng STL làm mesh hiển thị (`visual`), giữ nguyên collider hình học đơn giản (`primitive collision`), tuyệt đối không bật tùy chọn tự sinh convex collider từ mesh khi nhập vào Isaac Sim.
 
-Tạo lại asset sau mỗi lần sửa MJCF:
+Sinh lại toàn bộ asset dẫn xuất sau mỗi lần chỉnh `src/robot/cyberduck_v2.xml`:
 
 ```powershell
 python src/tools/robot/build_robot_only_mjcf.py
-python src/tools/robot/export_v2_urdf.py
+python src/tools/robot/export_v2_urdf.py --all
 python src/tools/robot/verify_model.py --steps 1000
+python src/tools/train/train_isaac.py --verify-asset
 ```
 
-URDF giữ inertial, frame, giới hạn khớp và collision. MJCF capsule được tách thành
-cylinder và hai sphere trong URDF. URDF không mang trọn bộ sensor, actuator,
-contact filtering, solver và armature của MJCF; phải cấu hình lại trong Isaac.
+## Hợp đồng điều khiển V2 bắt buộc giữ
 
-## Thứ tự thực hiện trong Isaac
-
-1. **Chốt phiên bản và môi trường riêng.** Theo hướng dẫn cài Isaac Lab và backend
-   tương ứng. Kiểm tra GPU, driver, VRAM và ví dụ có sẵn trước khi nhập robot.
-   Không cài đè môi trường MuJoCo đang chạy của dự án. Python được kiểm tra trong
-   phiên chuẩn hóa này chưa có `isaaclab`, `isaacsim`, `pxr`; Torch là bản CPU.
-2. **Nhập một robot.** Với Isaac Sim, thử URDF importer bằng
-   `src/robot/cyberduck_v2.urdf`; cũng có thể thử MJCF importer với bản robot riêng
-   nếu phiên bản đã chọn hỗ trợ. Xuất USD vào `src/robot/usd/` sau khi kiểm tra.
-   Đặt đơn vị mét, kg, giây; Z hướng lên; robot có floating base, không cố định
-   thân vào world. Kiểm tra importer xử lý đúng floating joint và link `world`.
-3. **Kiểm tra hình học và inertial sau import.** Dùng mesh cho hiển thị và
-   primitive cho collision; không tạo collider mới từ giáp ngoài rồi cộng thêm
-   collider dẫn xuất. Giữ khối lượng/inertia tường minh; không để importer tự
-   suy chúng từ mật độ mesh. So sánh kích thước, CoM và joint frames với bảng dưới.
-4. **Chạy điều khiển một robot.** Tạo sàn trong scene Isaac, kiểm tra dấu và
-   thứ tự từng khớp, đứng tại nominal pose, rồi thử target nhỏ và đẩy nhẹ.
-   Đọc state/contact bằng sensor hoặc API của backend; không dùng ground-truth
-   base velocity trong actor nếu deployment không có tín hiệu tương đương.
-5. **Port task sang Isaac Lab.** Viết environment/config riêng cho V2 trong `src/sim/isaac/`; ánh xạ
-   observation, action, reward, termination, reset và terrain từ code `src/sim/env/`.
-   Runner hiện tại gọi MuJoCo trực tiếp; đổi `--device cuda` không chuyển mô
-   phỏng sang Isaac hoặc làm physics chạy GPU.
-6. **Train tăng dần.** Bắt đầu 1 robot và ít environment không render, sau đó
-   tăng theo VRAM/throughput đo thực tế. Học đứng → đi trên sàn → đổi command →
-   nhiễu/tham số actuator → chướng ngại/cầu thang. Chỉ chạy dài sau khi các phép
-   đối chiếu đạt yêu cầu. Giữ log riêng cho từng backend và thông số solver.
-
-Nếu chọn backend Newton/MuJoCo Warp trong một bản Isaac Lab có hỗ trợ, dùng đúng
-tài liệu của bản đó và kiểm tra khả năng nhập asset/sensor; route này vẫn cần
-task Isaac Lab riêng và kiểm chứng tương tự. Chưa có backend Isaac nào được
-cài hoặc benchmark trong đợt chuẩn hóa này.
-
-## Hợp đồng phải giữ khi port
-
-| Đại lượng | Giá trị hiện tại của mô hình |
+| Đại lượng | Giá trị chuẩn hiện tại |
 | --- | --- |
-| Danh tính checkpoint | `cyberduck_v2.xml` |
-| Actor / privileged critic / action | 42 / 53 / 8 |
-| Physics timestep / decimation | 0.002 s / 10 |
-| Control timestep | 0.02 s, 50 Hz |
-| Khối lượng toàn robot | 0.811 kg; chưa phải khối lượng cân robot thật |
-| Cao độ gốc thân ở zero pose | 0.128 m; nominal pose có thể làm cao độ thay đổi |
-| Offset đùi / cẳng chân | 0.044 / 0.036 m |
-| Sole collision, mỗi chân | 0.050 × 0.026 × 0.008 m |
-| Giới hạn torque / tốc độ | ±1 Nm / 6 rad/s; giả định mô phỏng |
-| PD | kp 13.5 Nm/rad, kd 0.9 Nm·s/rad |
-| Damping / frictionloss / armature MJCF | 0.25 / 0.008 / 0.005 |
-| Clock | period 0.8 s; reset step về 0; tăng sau action kể cả command bằng 0 |
+| Danh tính checkpoint | `cyberduck_v2.xml` (`observation_schema` version `2`) |
+| Actor / Critic / Action | `37` / `48` / `8` |
+| Physics dt / Decimation | `0.002 s` / `10` (`50 Hz`, `control_dt = 0.02 s`) |
+| Khối lượng / Cao độ thân | `1.263 kg` (`1.262628 kg` ở 60% infill) / `0.202 m` |
+| Đùi / Cẳng chân / Đế chân | `0.060 m` / `0.054 m` / `0.082 x 0.046 x 0.012 m` |
+| PD ngoài & Giới hạn MG996R | `kp = 13.5 N.m/rad`, `kd = 0.9 N.m.s/rad`, `±1.0 N.m`, `6.0 rad/s` |
+| Động lực học khớp | `damping = 0.25`, `friction = 0.008`, `armature = 0.005` |
+| Gait clock | Chu kỳ `0.8 s`, reset step về `0`, tăng sau mỗi action kể cả khi command = `0` |
 
-Thứ tự khớp: `head_yaw`, `head_pitch`, `left_hip_roll`, `left_hip_pitch`,
-`left_knee_pitch`, `right_hip_roll`, `right_hip_pitch`, `right_knee_pitch`.
+Thứ tự khớp cố định (`JOINT_ORDER`): `head_yaw`, `head_pitch`, `left_hip_roll`, `left_hip_pitch`, `left_knee_pitch`, `right_hip_roll`, `right_hip_pitch`, `right_knee_pitch`.
 
-Actor nhận: gyro thân 3, projected gravity 3, command 3, góc khớp 8, vận tốc
-khớp 8, action trước 8, contact hai chân 2, phase sin/cos 2, range 5.
-Đối chiếu cách scale góc/vận tốc và xử lý range bằng `compute_observations`
-trong `src/sim/env/env_config.py`; giữ normalizer và clip khi export. Clock nằm ở
-hai vị trí cuối của block trước LiDAR. Quaternion API giữa các backend có thể
-khác thứ tự; kiểm tra rõ trước khi tính projected gravity.
+Vector `37` chiều của Actor gồm: `base_ang_vel` (3), `projected_gravity` (3), `commands [vx, vy, wz]` (3), `joint_pos` (8), `joint_vel` (8), `last_actions` (8), `foot_contact > 0.1 N` (2), và `phase_clock [sin, cos]` (2). Cảm biến `head_tof` chỉ dùng cho `ActiveHeadScanner` và planner điều hướng, không nằm trong 37 chiều của Actor. Vector `48` chiều của Critic nối thêm `11` chiều privileged gồm `base_lin_vel_body` (3), `contact_forces_z` (2), `terrain_height_at_feet` (2), `nearest_obstacle_dist` (1), `nearest_obstacle_rel_xy` (2) và `stage_norm` (1).
 
-Action hiện là residual quanh nominal pose và có rate limit, giới hạn góc,
-torque/tốc độ. Port `scale_actions`, `clip_action_rates` và vòng điều khiển từ
-`sim/env/run_parallel_sim.py`; không đưa trực tiếp [-1, 1] vào khớp như radian.
-Runner MuJoCo cập nhật PD ở physics step; nếu dùng PD tự viết trong Isaac thì
-không bật thêm một bộ drive PD khác. Bộ drive tích hợp cần được so sánh đáp ứng,
-không chỉ điền cùng kp/kd rồi giả định hai solver tương đương.
+Khi nhập `cyberduck_v2_isaac.urdf` qua `robot_cfg.py`:
+- Đặt `fix_base=False` để `trunk_base` là floating base.
+- Đặt `merge_fixed_joints=False` để `left_foot` và `right_foot` không bị gộp mất vào `shin`, giúp `ContactSensor` gắn đúng vào hai bàn chân.
+- Đặt `urdf_joint_drive` với `stiffness=0.0, damping=0.0` và `ImplicitActuatorCfg` với `stiffness=0.0`, vì vòng PD `kp=13.5, kd=0.9` chạy tường minh ở mỗi substep `500 Hz` qua `set_joint_effort_target` giống hệt `run_parallel_sim.py` (tránh lỗi PD kép).
 
-Các phép đối chiếu trước train dài: số khớp/axis/range đúng; tổng mass và CoM
-khớp nguồn; chân không xuyên sàn; động học từng khớp đúng dấu; nominal stance
-không reset để che ngã; state/action/reward hữu hạn; torque được chặn; observation
-cùng state cho cùng kết quả; reset và time-limit bootstrap giữ nguyên quy tắc.
-Đo sai khác quỹ đạo thay vì yêu cầu hai solver có kết quả bit-for-bit.
+## Các bước cài đặt và chạy trên môi trường GPU (Windows hoặc Linux)
 
-## Chốt cơ khí MG996R trước sim-to-real
-
-Đo đúng biến thể servo sẽ mua: thân, tai bắt vít, tâm lỗ, tâm/trục spline, horn,
-chiều cao horn và vùng dây. Dựng gối đỡ/horn theo các mặt chuẩn đó, rồi sweep
-toàn bộ giới hạn 8 khớp để kiểm tra giáp, đùi, cẳng chân và dây không va chạm.
-Không phóng to khối micro-servo để coi là hoàn tất thiết kế MG996R.
-
-Cân từng cụm gồm servo, horn, vít, pin, dây và bo mạch; cập nhật inertial/CoM
-trong MJCF rồi sinh lại hai asset dẫn xuất. Đo tốc độ, giới hạn torque hữu dụng,
-deadband, backlash, độ trễ và nguồn cấp khi nhiều servo chạy đồng thời. Chính
-các số đo này quyết định khoảng randomization và chính sách triển khai.
-
-Runtime Pi hiện dùng góc lệnh làm ước lượng góc khớp, cùng fallback cho một số
-tín hiệu contact/range. Cần bổ sung phản hồi hoặc mô phỏng đúng thiếu hụt cảm
-biến đó trước khi coi policy có thể chuyển sang robot thật.
-
-Các checkpoint cũ trong `models/checkpoints/cyberduck_v2_*.pt` thiếu identity/schema;
-chúng không phải mốc V2 đã nghiệm thu. Các header ESP đang có cần được export
-lại từ policy V2 hợp lệ; compiler guard sẽ từ chối header cũ. Train mới sau khi
-chốt hình học, giữ đường dẫn output riêng cho smoke test và benchmark.
-
-## Tài liệu chính thức
-
-- [Isaac Lab: cài đặt và workflow](https://isaac-sim.github.io/IsaacLab/)
-- [Isaac Sim: yêu cầu hệ thống và import robot](https://docs.isaacsim.omniverse.nvidia.com/)
-
-Chọn đúng nhánh tài liệu theo phiên bản đã cài; file này mô tả hợp đồng V2 và
-trình tự chuyển đổi, không xác nhận kết quả chạy Isaac.
+1. **Cài môi trường Isaac Lab riêng** (dùng Conda/venv tách biệt hoàn toàn với Python MuJoCo hiện tại, cài PyTorch CUDA phù hợp GPU RTX 3070 8 GB và Isaac Sim / Isaac Lab theo [tài liệu chính thức Isaac Lab](https://isaac-sim.github.io/IsaacLab/)).
+2. **Kiểm tra asset trước khi khởi chạy Isaac Sim:**
+   ```bash
+   python src/tools/train/train_isaac.py --verify-asset
+   python -m pytest tests/sim/test_isaac_contract_and_env.py -q
+   ```
+3. **Chạy thử 1–4 robot có giao diện hoặc headless** để kiểm tra đứng yên tại tư thế nominal (`hip_pitch = -0.15`, `knee_pitch = +0.15`), dấu khớp, tiếp xúc đế chân không xuyên sàn và không xuất hiện `NaN`:
+   ```bash
+   python src/tools/train/train_isaac.py --num-envs 4 --max-iterations 5 --rollout-steps 24
+   ```
+4. **Huấn luyện quy mô GPU trên RTX 3070 8 GB** (bắt đầu từ `1024`–`2048` env headless, theo dõi VRAM và FPS):
+   ```bash
+   python src/tools/train/train_isaac.py --headless --num-envs 1024 --max-iterations 500 --symmetry-coef 0.5 --max-action-delay 2
+   ```
+5. **Nếu train bằng RSL-RL bên ngoài** và muốn đưa ngược về hệ thống xuất ONNX / ESP32 của CyberDuck V2:
+   ```bash
+   python src/tools/train/train_isaac.py --convert-rsl-rl path/to/rsl_rl_model.pt --save-path models/checkpoints/cyberduck_v2_ppo.pt
+   ```
+6. **Xuất ONNX cho Raspberry Pi và C-header INT8 cho Dual ESP32-S3:**
+   ```bash
+   python duck.py export --target all
+   ```
