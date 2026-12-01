@@ -46,7 +46,14 @@ from sim.env.env_config import (
     scale_actions,
     small_angle_rotation_matrix,
 )
-from sim.env.terrain_curriculum import apply_stage, apply_stair_stage, STAIR_STAGES, randomize_pillars, submerge_pillars
+from sim.env.terrain_curriculum import (
+    ALL_PILLAR_NAMES,
+    STAIR_STAGES,
+    apply_stage,
+    apply_stair_stage,
+    randomize_pillars,
+    submerge_pillars,
+)
 from sim.behaviors.active_head_scanner import ActiveHeadScanner
 from sim.behaviors.self_righting import FallClassifier, FallPredictor, SelfRightingController
 from sim.behaviors.nav_planner import LidarWaypointPlanner, NavPlannerConfig
@@ -169,7 +176,7 @@ def update_gait_hysteresis_state(
     swing_clear_time: np.ndarray,
     swing_clear_steps: np.ndarray,
     dt: float,
-    clearance_thresh: float = 0.008,
+    clearance_thresh: float = 0.014,
     min_swing_time: float = 0.04,
     min_swing_steps: int = 2,
 ) -> np.ndarray:
@@ -382,6 +389,9 @@ class ParallelSimRunner:
         self.completed_ep_lens: deque = deque(maxlen=100)
         self.completed_distances_x: deque = deque(maxlen=100)
         self.completed_distances_y: deque = deque(maxlen=100)
+        self.completed_swing_clearances: deque = deque(maxlen=100)
+        self.ep_swing_clr_sum = np.zeros(self.num_envs, dtype=np.float64)
+        self.ep_swing_clr_count = np.zeros(self.num_envs, dtype=np.int32)
         self.feet_air_time = np.zeros((self.num_envs, 2), dtype=np.float32)
         self.last_feet_contact = np.ones((self.num_envs, 2), dtype=bool)
         self.double_support_time = np.zeros(self.num_envs, dtype=np.float64)
@@ -407,16 +417,9 @@ class ParallelSimRunner:
         # Obstacle avoidance and approach-velocity tracking state
         self.control_dt = float(self.model.opt.timestep * self.decimation)
         self.obstacle_geom_ids: List[int] = []
-        _SLALOM_PILLAR_NAMES = [
-            "pillar_l1_left", "pillar_l1_right",
-            "pillar_l2_center",
-            "pillar_l3_left", "pillar_l3_right",
-            "pillar_back",
-        ]
-        _LEGACY_OBSTACLE_NAMES = [
+        obstacle_names = list(ALL_PILLAR_NAMES) + [
             "obstacle_front", "obstacle_left", "obstacle_right", "obstacle_back",
         ]
-        obstacle_names = _SLALOM_PILLAR_NAMES + _LEGACY_OBSTACLE_NAMES
         for name in obstacle_names:
             gid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, name)
             if gid != -1:
@@ -462,26 +465,24 @@ class ParallelSimRunner:
         self._dynamics_data = mujoco.MjData(self.model)
         self._randomize_model_dynamics()
 
-        # Curriculum stage
         self.curriculum_stage = int(stage)
-        self.set_stage(self.curriculum_stage)
-
-        # Determine staircase bounding box for edge-fall detection
-        self.stair_min_x = 0.08
-        self.stair_max_x = 1.10
-        self.stair_half_w = 0.40
-        stair_gids = []
-        for gid in range(self.model.ngeom):
-            gname = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, gid)
-            if gname and ("stair" in gname or "platform" in gname):
-                stair_gids.append(gid)
-        self.terrain_gids = stair_gids
+        self.terrain_gids = [
+            gid
+            for gid in range(self.model.ngeom)
+            if (gname := mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, gid))
+            and ("stair" in gname or "platform" in gname or gname == "floor_exit")
+        ]
         self.terrain_box_gids: List[int] = [
             gid
             for gid in range(self.model.ngeom)
             if self.model.geom_bodyid[gid] == 0
             and self.model.geom_type[gid] == mujoco.mjtGeom.mjGEOM_BOX
+            and not (mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, gid) or "").startswith("arena_")
         ]
+        self.stair_min_x = 0.08
+        self.stair_max_x = 1.10
+        self.stair_half_w = 0.45
+        self.set_stage(self.curriculum_stage)
         if (
             self.left_foot_gid != -1
             and self.right_foot_gid != -1
@@ -497,7 +498,7 @@ class ParallelSimRunner:
             )
         else:
             self._sole_pts_local = None
-        if stair_gids:
+        if stair_gids := getattr(self, "terrain_gids", []):
             self.stair_min_x = float(min(self.model.geom_pos[g, 0] - self.model.geom_size[g, 0] for g in stair_gids))
             self.stair_max_x = float(max(self.model.geom_pos[g, 0] + self.model.geom_size[g, 0] for g in stair_gids))
             self.stair_half_w = float(min(self.model.geom_size[g, 1] for g in stair_gids))
@@ -516,11 +517,20 @@ class ParallelSimRunner:
         ]
         self.limp_active = np.zeros(self.num_envs, dtype=bool)
 
-        # Hierarchical waypoint navigation planner (L2)
+        # Hierarchical waypoint navigation planner (L2): auto-ready in curriculum mode for Stage 2 & 3
         self.use_nav_planner = bool(use_nav_planner)
         self.nav_goal_xy = tuple(nav_goal_xy)
-        if self.use_nav_planner:
-            self.nav_planner = LidarWaypointPlanner(nav_planner_cfg)
+        if self.use_nav_planner or self.terrain_mode == "curriculum":
+            eff_nav_cfg = (
+                nav_planner_cfg
+                if nav_planner_cfg is not None
+                else (
+                    NavPlannerConfig(safe_dist=0.75, max_vx=0.25, max_wz=0.55)
+                    if self.terrain_mode == "curriculum"
+                    else None
+                )
+            )
+            self.nav_planner = LidarWaypointPlanner(eff_nav_cfg)
         else:
             self.nav_planner = None
 
@@ -576,6 +586,20 @@ class ParallelSimRunner:
         """Alias for set_cmd_modes."""
         self.set_cmd_modes(mode)
 
+    def _has_active_stairs(self) -> bool:
+        """Return True if at least one staircase geom is raised above floor (top_z > 0.001)."""
+        return any(
+            float(self.model.geom_pos[gid, 2] + self.model.geom_size[gid, 2]) > 0.001
+            for gid in getattr(self, "terrain_gids", ())
+        )
+
+    def _nav_active(self) -> bool:
+        """Return True when brow-ToF head scanning & waypoint planner navigation are active."""
+        return bool(
+            getattr(self, "use_nav_planner", False)
+            or (self.terrain_mode == "curriculum" and self._has_active_obstacles())
+        )
+
     def set_stage(self, stage: int) -> None:
         """Update terrain and obstacle curriculum stage."""
         prev_stage = getattr(self, "curriculum_stage", None)
@@ -587,10 +611,16 @@ class ParallelSimRunner:
             apply_stair_stage(self.model, self.curriculum_stage)
         else:
             apply_stage(self.model, self.curriculum_stage)
+        terrain_gids = getattr(self, "terrain_gids", ())
+        if terrain_gids:
+            self.stair_min_x = float(min(self.model.geom_pos[g, 0] - self.model.geom_size[g, 0] for g in terrain_gids))
+            self.stair_max_x = float(max(self.model.geom_pos[g, 0] + self.model.geom_size[g, 0] for g in terrain_gids))
+            self.stair_half_w = float(min(self.model.geom_size[g, 1] for g in terrain_gids))
         if prev_stage is not None and self.curriculum_stage != prev_stage:
             self.completed_ep_lens.clear()
             self.completed_distances_x.clear()
             self.completed_distances_y.clear()
+            self.completed_swing_clearances.clear()
 
     def _extract_foot_dynamics(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Extract foot heights, horizontal velocities, and 3D contact forces in world frame.
@@ -687,7 +717,7 @@ class ParallelSimRunner:
 
         Extracts current robot pose (qpos[:2], qpos[3:7]) and active head_tof / 5-ray LiDAR ranges.
         """
-        if not getattr(self, "use_nav_planner", False) or getattr(self, "nav_planner", None) is None:
+        if not self._nav_active() or getattr(self, "nav_planner", None) is None:
             return
 
         if env_indices is None:
@@ -762,7 +792,12 @@ class ParallelSimRunner:
 
     def randomize_stage_pillars(self) -> List[str]:
         """Synchronously randomize active slalom pillars on shared model outside worker threads."""
-        if self.randomize_pillars_enabled and self.terrain_mode == "hurdles" and self.curriculum_stage >= 1:
+        if (
+            self.randomize_pillars_enabled
+            and self.terrain_mode in ("curriculum", "hurdles")
+            and self.curriculum_stage >= 1
+            and self._has_active_obstacles()
+        ):
             return randomize_pillars(
                 self.model,
                 stage=self.curriculum_stage,
@@ -852,6 +887,15 @@ class ParallelSimRunner:
                 self.commands[env_idx, 0] = 0.0
                 self.commands[env_idx, 1] = 0.0
                 self.commands[env_idx, 2] = sign * mag
+            elif self.terrain_mode == "curriculum":
+                self.commands[env_idx, 0] = self.rng.uniform(0.18, 0.25)
+                self.commands[env_idx, 1] = self.rng.uniform(-0.03, 0.03)
+                if self._nav_active():
+                    self.commands[env_idx, 2] = 0.0
+                elif float(self.rng.random()) < 0.20:
+                    self.commands[env_idx, 2] = self.rng.uniform(-0.30, 0.30)
+                else:
+                    self.commands[env_idx, 2] = self.rng.uniform(-0.04, 0.04)
             elif self.terrain_mode in ("hurdles", "stairs"):
                 self.commands[env_idx, 0] = self.rng.uniform(0.18, 0.25)
                 self.commands[env_idx, 1] = self.rng.uniform(-0.03, 0.03)
@@ -896,6 +940,9 @@ class ParallelSimRunner:
         self.progress_streak[env_idx] = 0
         self.swing_clear_time[env_idx] = 0.0
         self.swing_clear_steps[env_idx] = 0
+        self.ep_swing_clr_sum[env_idx] = 0.0
+        self.ep_swing_clr_count[env_idx] = 0
+        self.head_scanners[env_idx].reset()
         self.episode_steps[env_idx] = 0
         self.feet_air_time[env_idx] = 0.0
         self.last_feet_contact[env_idx] = True
@@ -1291,6 +1338,21 @@ class ParallelSimRunner:
         else:
             scaled_targets = scale_actions(exec_actions, self.cfg, nominal_centered=True)
 
+        nav_scan_active = self._nav_active()
+        if nav_scan_active:
+            walk_scan_mask = self.cmd_modes == int(LocomotionMode.WALK)
+            if np.any(walk_scan_mask):
+                scan_angles = np.array(
+                    [
+                        self.head_scanners[i].desired_head_angles(
+                            "SCAN_NAV", float(self.episode_steps[i] * self.control_dt)
+                        )
+                        for i in range(self.num_envs)
+                    ],
+                    dtype=np.float32,
+                )
+                scaled_targets[walk_scan_mask, 0:2] = scan_angles[walk_scan_mask]
+
         assisted_recovery_flags = np.zeros(self.num_envs, dtype=bool)
         if self.enable_auto_recovery:
             for i in range(self.num_envs):
@@ -1347,7 +1409,7 @@ class ParallelSimRunner:
         self.episode_steps += 1
 
         # 4. Extract observations, compute rewards, and check done flags
-        if self.use_nav_planner:
+        if nav_scan_active:
             self.update_nav_commands()
 
         next_obs = np.empty((self.num_envs, self.obs_dim), dtype=np.float32)
@@ -1460,6 +1522,11 @@ class ParallelSimRunner:
             & (self.cmd_modes != int(LocomotionMode.SIT))
             & (self.cmd_modes != int(LocomotionMode.LIE))
         )
+        swing_any = (~curr_contact[:, 0]) | (~curr_contact[:, 1])
+        swing_clr_step = np.where(swing_any, np.max(sole_clearance * (~curr_contact), axis=-1), 0.0)
+        swing_clr_mask = active_walk & swing_any
+        self.ep_swing_clr_sum = np.where(swing_clr_mask, self.ep_swing_clr_sum + swing_clr_step, self.ep_swing_clr_sum)
+        self.ep_swing_clr_count = np.where(swing_clr_mask, self.ep_swing_clr_count + 1, self.ep_swing_clr_count)
         swing_valid = update_gait_hysteresis_state(
             active_walk=active_walk,
             body_vx=base_lin_vel_body[:, 0],
@@ -1474,7 +1541,7 @@ class ParallelSimRunner:
             dt=self.control_dt,
         )
 
-        if self.use_nav_planner:
+        if nav_scan_active:
             goal_xy = np.asarray(self.nav_goal_xy, dtype=np.float32)[:2]
             dx_g = goal_xy[0] - root_x
             dy_g = goal_xy[1] - root_y
@@ -1538,6 +1605,8 @@ class ParallelSimRunner:
             multiplicative_posture_reward=self.multiplicative_posture_reward,
             head_err_ema=(self.head_err_ema if self.enable_head_ema_penalty else None),
             action_over_limit_threshold=self.action_over_limit_threshold,
+            stair_start_x=(float(self.stair_min_x) - 0.05 if self._has_active_stairs() else 1.35),
+            head_scan_active=nav_scan_active,
         )
         rewards = reward_dict["total_reward"]
         self.last_joint_vel[:] = joint_vel
@@ -1593,7 +1662,7 @@ class ParallelSimRunner:
         fallen = z_fallen | tilt_fallen | yaw_fallen | diverged
 
         edge_fallen = np.zeros(self.num_envs, dtype=bool)
-        if self.terrain_mode == "stairs":
+        if self.terrain_mode == "stairs" or (self.terrain_mode == "curriculum" and self._has_active_stairs()):
             stair_cfg = STAIR_STAGES[max(0, min(self.curriculum_stage, len(STAIR_STAGES) - 1))]
             half_w = getattr(self, "stair_half_w", stair_cfg.stair_width / 2.0)
             min_x = getattr(self, "stair_min_x", 0.08)
@@ -1606,6 +1675,10 @@ class ParallelSimRunner:
         if self.terrain_mode == "hurdles":
             in_pillar_zone = (root_x >= 0.20) & (root_x <= 1.20)
             corridor_fallen = in_pillar_zone & (np.abs(root_y) > 0.55)
+            fallen = fallen | corridor_fallen
+        elif self.terrain_mode == "curriculum" and self._has_active_obstacles():
+            in_pillar_zone = (root_x >= 0.20) & (root_x <= 3.60)
+            corridor_fallen = in_pillar_zone & (np.abs(root_y) > 1.50)
             fallen = fallen | corridor_fallen
 
         if self.enable_auto_recovery:
@@ -1670,6 +1743,8 @@ class ParallelSimRunner:
                     self.completed_ep_lens.append(int(self.episode_steps[i]))
                     self.completed_distances_x.append(float(root_x[i]))
                     self.completed_distances_y.append(float(root_y[i]))
+                    ep_clr = float(self.ep_swing_clr_sum[i] / self.ep_swing_clr_count[i]) if self.ep_swing_clr_count[i] > 0 else 0.0
+                    self.completed_swing_clearances.append(ep_clr)
                     next_obs[i] = self.reset_env(i)
                 if self.num_envs > 1 and np.all(dones):
                     self._randomize_model_dynamics()
@@ -1724,6 +1799,8 @@ class ParallelSimRunner:
                 self.completed_ep_lens.append(int(self.episode_steps[i]))
                 self.completed_distances_x.append(float(root_x[i]))
                 self.completed_distances_y.append(float(root_y[i]))
+                ep_clr = float(self.ep_swing_clr_sum[i] / self.ep_swing_clr_count[i]) if self.ep_swing_clr_count[i] > 0 else 0.0
+                self.completed_swing_clearances.append(ep_clr)
                 infos[i]["episode_length"] = int(self.episode_steps[i])
                 infos[i]["distance_x"] = float(root_x[i])
                 infos[i]["episode_distance_y"] = float(root_y[i])
@@ -1758,6 +1835,15 @@ class ParallelSimRunner:
         if len(self.completed_distances_y) > 0:
             return float(np.mean(self.completed_distances_y))
         return float(np.mean([d.qpos[1] for d in self.datas]))
+
+    def get_mean_swing_clearance(self) -> float:
+        """Return average swinging-sole clearance (m) from completed episodes (or active envs if empty)."""
+        if len(self.completed_swing_clearances) > 0:
+            return float(np.mean(self.completed_swing_clearances))
+        valid = self.ep_swing_clr_count > 0
+        if np.any(valid):
+            return float(np.mean(self.ep_swing_clr_sum[valid] / self.ep_swing_clr_count[valid]))
+        return 0.0
 
     def get_success_rate(self, min_dist: float = 1.5) -> float:
         """Return proportion of completed episodes that achieved at least min_dist along X."""

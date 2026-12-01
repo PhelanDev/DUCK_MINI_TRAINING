@@ -435,7 +435,7 @@ def evaluate_deterministic_rollout(
     obs_rms: RunningMeanStd,
     model_path: Union[str, Path],
     stage: int,
-    terrain_mode: str = "stairs",
+    terrain_mode: str = "curriculum",
     stand_still: bool = False,
     max_steps: int = 250,
     device: Union[str, torch.device] = "cpu",
@@ -461,6 +461,7 @@ def evaluate_deterministic_rollout(
         terrain_mode=terrain_mode, stand_still=stand_still,
         friction_range=(1.2, 1.2), randomize_pillars=False,
         max_action_delay_steps=int(max_action_delay),
+        nav_goal_xy=(4.5, 0.0),
     )
     if runner.num_envs != 1:
         raise ValueError("Deterministic evaluation requires a dedicated single-env runner")
@@ -595,10 +596,10 @@ def train_ppo(
     device: Optional[str] = None,
     verbose: bool = True,
     start_stage: int = 0,
-    hold_iters: int = 5,
+    hold_iters: int = 6,
     resume: bool = False,
     load_checkpoint: Optional[Union[str, Path]] = None,
-    terrain_mode: str = "stairs",
+    terrain_mode: str = "curriculum",
     log_interval: int = 50,
     save_interval: int = 250,
     stand_first: bool = False,
@@ -738,6 +739,7 @@ def train_ppo(
         encoder_bias_rad=encoder_bias_rad,
         imu_mount_max_rad=imu_mount_max_rad,
         delay_joint_vel_obs=delay_joint_vel_obs,
+        nav_goal_xy=(4.5, 0.0),
     )
     if curriculum_smoothness:
         runner.cfg = MicroDuck8DoFConfig()
@@ -1328,6 +1330,7 @@ def train_ppo(
             mean_ep_len = runner.get_mean_episode_length()
             mean_dist_x = runner.get_mean_distance_x()
             mean_dist_y = runner.get_mean_distance_y() if hasattr(runner, "get_mean_distance_y") else 0.0
+            mean_swing_clr = runner.get_mean_swing_clearance() if hasattr(runner, "get_mean_swing_clearance") else 0.0
             stage_req_dist = STAGE_MIN_DISTANCE_X.get(current_stage, STAGE_MIN_DISTANCE_X[max(STAGE_MIN_DISTANCE_X)])
             cohort_success_rate = runner.get_success_rate(stage_req_dist)
             rew_lin_vel_ratio = float(np.mean(step_lin_vels)) if step_lin_vels else 0.0
@@ -1336,6 +1339,7 @@ def train_ppo(
             metrics["bootstrapped_mean_reward"] = float(rewards_buffer.mean().item())
             metrics["mean_distance_x"] = float(mean_dist_x)
             metrics["mean_distance_y"] = float(mean_dist_y)
+            metrics["mean_swing_clearance"] = float(mean_swing_clr)
             metrics["success_rate"] = float(cohort_success_rate)
             metrics["stage"] = current_stage
             metrics["hold_count"] = hold_count
@@ -1361,6 +1365,7 @@ def train_ppo(
                         stage=rollout_stage, terrain_mode=terrain_mode, stand_still=False,
                         friction_range=(1.2, 1.2), randomize_pillars=False,
                         max_action_delay_steps=int(max_action_delay),
+                        nav_goal_xy=(4.5, 0.0),
                     )
                 det_x, det_reward = evaluate_deterministic_rollout(
                     model=model, obs_rms=obs_rms, model_path=sim_model_path,
@@ -1384,6 +1389,7 @@ def train_ppo(
                     if verbose:
                         print(f"[PPO] [BEST] {best_save_path.name}: DetDistX={det_x:.3f}m")
 
+            max_lat_drift = 0.45 if runner._has_active_obstacles() else 0.25
             if terrain_mode == "stairs":
                 new_stage, hold_count = next_stair_stage(
                     stage=current_stage,
@@ -1395,6 +1401,8 @@ def train_ppo(
                     min_distance_x=stage_req_dist,
                     success_rate=cohort_success_rate,
                     mean_distance_y=mean_dist_y,
+                    max_lateral_drift_y=max_lat_drift,
+                    mean_swing_clearance=mean_swing_clr,
                 )
                 if new_stage != current_stage:
                     if new_stage > rollout_stage:
@@ -1417,6 +1425,8 @@ def train_ppo(
                     min_distance_x=stage_req_dist,
                     success_rate=cohort_success_rate,
                     mean_distance_y=mean_dist_y,
+                    max_lateral_drift_y=max_lat_drift,
+                    mean_swing_clearance=mean_swing_clr,
                 )
                 if new_stage != current_stage:
                     if new_stage > rollout_stage:
@@ -1445,8 +1455,8 @@ def train_ppo(
             if verbose and (iteration % print_interval == 0 or iteration == start_iteration or iteration == total_target_iters):
                 det_suffix = (f" | DetDistX: {metrics['det_distance_x']:.2f}m | DetRew: {metrics['det_reward']:+.3f}"
                               if metrics["det_distance_x"] is not None and metrics["det_reward"] is not None else "")
-                print(f"[Iteration {iteration:04d}/{total_target_iters}] Stage: {current_stage} | "
-                      f"EpLen: {mean_ep_len:.1f} | DistX: {mean_dist_x:.2f}m | "
+                print(f"[Iteration {iteration:04d}/{total_target_iters}] Stage: {current_stage} ({hold_count}/{hold_iters}) | "
+                      f"EpLen: {mean_ep_len:.1f} | DistX: {mean_dist_x:.2f}m | Clr: {mean_swing_clr * 1000.0:.1f}mm | "
                       f"Reward: {metrics['mean_reward']:+.3f} | KL: {metrics['approx_kl']:.4f}"
                       f"{det_suffix}", flush=True)
 
@@ -1508,10 +1518,10 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Run quick lightweight iterations for CI/CD testing")
     parser.add_argument("--device", type=str, default=None, help="Device to run on ('cpu', 'cuda')")
     parser.add_argument("--start-stage", type=int, default=0, help="Initial terrain curriculum stage (0 to 3)")
-    parser.add_argument("--hold-iters", type=int, default=5, help="Number of consecutive iterations required to advance stage (default: 5)")
+    parser.add_argument("--hold-iters", type=int, default=6, help="Number of consecutive iterations required to advance stage (default: 6)")
     parser.add_argument("--resume", action="store_true", help="Resume training from existing save-path checkpoint")
     parser.add_argument("--load-checkpoint", type=str, default=None, help="Path to checkpoint file to resume from")
-    parser.add_argument("--terrain", type=str, choices=["flat", "stairs", "hurdles"], default="stairs", help="Terrain mode: 'flat', 'stairs', or 'hurdles' (default: stairs)")
+    parser.add_argument("--terrain", type=str, choices=["curriculum", "flat", "stairs", "hurdles"], default="curriculum", help="Terrain mode: 'curriculum' (4 dedicated maps), 'flat', 'stairs', or 'hurdles' (default: curriculum)")
     parser.add_argument("--log-interval", type=int, default=50, help="Print training logs every N iterations (default: 50)")
     parser.add_argument("--save-interval", type=int, default=250, help="Save periodic checkpoint every N iterations (default: 250)")
     parser.add_argument("--stand-first", action="store_true", help="Start training with zero velocity commands (stand still curriculum) until stable")

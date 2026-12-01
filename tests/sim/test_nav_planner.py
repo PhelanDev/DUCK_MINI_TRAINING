@@ -252,3 +252,29 @@ def test_nav_planner_halts_forward_velocity_on_blocked_rays():
     assert cmd_front_blocked[0] == 0.0
 
 
+def test_curriculum_stage2_auto_engages_head_scan_and_detects_tall_pillars():
+    """Stage 2 (16-pillar map) in curriculum mode must sweep brow ToF and detect 0.56m tall pillars."""
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(
+        model_path="src/robot/cyberduck_v2.xml",
+        num_envs=1,
+        num_threads=1,
+        stage=2,
+        terrain_mode="curriculum",
+        nav_goal_xy=(4.5, 0.0),
+    )
+    try:
+        assert runner._nav_active() is True
+        runner.reset()
+        tof_readings = []
+        actions = np.zeros((1, runner.action_dim), dtype=np.float32)
+        for _ in range(35):
+            runner.step(actions)
+            tof_readings.append(runner.get_head_tof_range(0))
+        assert min(tof_readings) < 1.99, f"Expected brow head_tof to detect Stage 2 pillars, min={min(tof_readings)}"
+        assert np.all(np.isfinite(runner.commands[0, :3]))
+    finally:
+        runner.close()
+
+

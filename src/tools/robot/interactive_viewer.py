@@ -79,9 +79,18 @@ except Exception:
     STAIR_STAGES = []
 
 try:
-    from sim.env.run_parallel_sim import extract_filtered_lidar_ranges
+    from sim.env.run_parallel_sim import extract_filtered_head_tof_range, extract_filtered_lidar_ranges
 except Exception:
+    extract_filtered_head_tof_range = None
     extract_filtered_lidar_ranges = None
+
+try:
+    from sim.behaviors.active_head_scanner import ActiveHeadScanner
+    from sim.behaviors.nav_planner import LidarWaypointPlanner, NavPlannerConfig
+except Exception:
+    ActiveHeadScanner = None
+    LidarWaypointPlanner = None
+    NavPlannerConfig = None
 
 try:
     import mujoco
@@ -325,6 +334,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Verified JSON observation schema for legacy checkpoint/ONNX without embedded schema",
+    )
+    parser.add_argument(
+        "--nav",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable active brow-ToF scanning + waypoint avoidance (default: auto when policy runs on obstacle stage)",
     )
     return parser
 
@@ -792,6 +807,112 @@ def _step_viewer_policy_control(
     return targets, targets, actions
 
 
+def _init_viewer_nav_context(
+    model: Any,
+    policy: Any,
+    use_nav: Optional[bool],
+    nav_goal_xy: Tuple[float, float] = (4.5, 0.0),
+) -> Dict[str, Any]:
+    """Build active brow-ToF scanner & planner context for viewer navigation."""
+    tof_site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "site_head_tof")
+    tof_sensor_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SENSOR, "head_tof")
+    tof_sensor_adr = int(model.sensor_adr[tof_sensor_id]) if tof_sensor_id != -1 else -1
+
+    has_active_pillars = False
+    for gid in range(model.ngeom):
+        gname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, gid) or ""
+        if gname.startswith("pillar_") and float(model.geom_pos[gid, 2]) > 0.0:
+            has_active_pillars = True
+            break
+
+    enabled = bool(use_nav) if use_nav is not None else bool(policy is not None and has_active_pillars)
+    can_scan = enabled and (ActiveHeadScanner is not None) and (LidarWaypointPlanner is not None) and (tof_sensor_adr >= 0)
+    return {
+        "enabled": can_scan,
+        "scanner": ActiveHeadScanner(max_range_m=2.0) if ActiveHeadScanner is not None else None,
+        "planner": (
+            LidarWaypointPlanner(NavPlannerConfig(safe_dist=0.75, max_vx=0.25, max_wz=0.55))
+            if (LidarWaypointPlanner is not None and NavPlannerConfig is not None)
+            else None
+        ),
+        "tof_site_id": tof_site_id,
+        "tof_sensor_adr": tof_sensor_adr,
+        "nav_goal_xy": tuple(nav_goal_xy),
+    }
+
+
+def _read_viewer_tof(model: Any, data: Any, nav_ctx: Dict[str, Any]) -> float:
+    """Read filtered brow ToF range in meters."""
+    if extract_filtered_head_tof_range is None or nav_ctx["tof_sensor_adr"] < 0:
+        return 2.0
+    return float(
+        extract_filtered_head_tof_range(
+            model,
+            data,
+            lidar_max=2.0,
+            site_id=nav_ctx["tof_site_id"],
+            sensor_adr=nav_ctx["tof_sensor_adr"],
+        )
+    )
+
+
+def _step_viewer_nav(
+    model: Any,
+    data: Any,
+    nav_ctx: Dict[str, Any],
+    sim_time_s: float,
+    base_cmd_vel: Tuple[float, float, float],
+) -> Tuple[Tuple[float, float, float], Optional[Tuple[float, float]], float]:
+    """Update active ToF sweep buffer and compute obstacle-avoidance velocity command."""
+    tof_m = _read_viewer_tof(model, data, nav_ctx)
+    if not nav_ctx["enabled"]:
+        return tuple(float(x) for x in base_cmd_vel), None, tof_m
+
+    head_yaw = float(data.sensordata[12]) if len(data.sensordata) > 13 else 0.0
+    head_pitch = float(data.sensordata[13]) if len(data.sensordata) > 13 else 0.0
+    nav_ctx["scanner"].update(head_yaw, head_pitch, tof_m, sim_time_s)
+    rays = nav_ctx["scanner"].get_virtual_rays(sim_time_s)
+    nav_cmd = nav_ctx["planner"].compute_command_from_quat(
+        pos_xy=np.asarray(data.qpos[:2], dtype=np.float32),
+        quat_wxyz=np.asarray(data.qpos[3:7], dtype=np.float32),
+        goal_xy=np.asarray(nav_ctx["nav_goal_xy"], dtype=np.float32),
+        lidar_ranges=rays,
+    )
+    head_scan = nav_ctx["scanner"].desired_head_angles("SCAN_NAV", sim_time_s)
+    return (float(nav_cmd[0]), float(nav_cmd[1]), float(nav_cmd[2])), head_scan, tof_m
+
+
+def _render_tof_laser(viewer: Any, data: Any, nav_ctx: Dict[str, Any], tof_m: float) -> None:
+    """Draw a live 3D ToF rangefinder beam inside passive MuJoCo viewer user_scn."""
+    sid = int(nav_ctx.get("tof_site_id", -1))
+    user_scn = getattr(viewer, "user_scn", None)
+    if sid < 0 or user_scn is None:
+        return
+    origin = np.array(data.site_xpos[sid], dtype=np.float64)
+    direction = np.array(data.site_xmat[sid], dtype=np.float64).reshape(3, 3)[:, 2]
+    beam_len = float(np.clip(tof_m, 0.04, 2.0))
+    end_pt = origin + beam_len * direction
+    rgba = (
+        np.array([1.0, 0.25, 0.12, 0.95], dtype=np.float32)
+        if beam_len < 1.20
+        else np.array([0.0, 0.95, 1.0, 0.85], dtype=np.float32)
+    )
+    user_scn.ngeom = 0
+    if user_scn.maxgeom < 1:
+        return
+    geom = user_scn.geoms[0]
+    mujoco.mjv_initGeom(
+        geom,
+        type=mujoco.mjtGeom.mjGEOM_LINE,
+        size=np.zeros(3, dtype=np.float64),
+        pos=np.zeros(3, dtype=np.float64),
+        mat=np.eye(3, dtype=np.float64).ravel(),
+        rgba=rgba,
+    )
+    mujoco.mjv_connector(geom, mujoco.mjtGeom.mjGEOM_LINE, 3.0, origin, end_pt)
+    user_scn.ngeom = 1
+
+
 def run_simulation_headless(
     model_path: Optional[Union[str, Path]] = None,
     pose: str = "stand",
@@ -808,6 +929,7 @@ def run_simulation_headless(
     track: bool = False,
     target_color: str = "yellow",
     legacy_observation_schema: Optional[Dict[str, Any]] = None,
+    use_nav: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Execute a headless simulation without GUI window for verification and testing."""
     if not _MUJOCO_AVAILABLE:
@@ -834,6 +956,8 @@ def run_simulation_headless(
     last_actions = np.zeros(8, dtype=np.float32)
     last_targets = np.array(data.qpos[7:15], dtype=np.float32)
     targets = target_pose
+    nav_ctx = _init_viewer_nav_context(model, policy, use_nav)
+    eff_cmd_vel = tuple(float(x) for x in cmd_vel)
 
     # Setup visual servoing if requested
     blob_tracker = ColorBlobTracker(target_color) if (track and _VISION_TRACKER_AVAILABLE) else None
@@ -848,9 +972,13 @@ def run_simulation_headless(
     for step_idx in range(total_steps):
         if policy is not None:
             if step_idx % decimation == 0:
+                eff_cmd_vel, head_scan, _ = _step_viewer_nav(model, data, nav_ctx, sim_time, cmd_vel)
                 targets, last_targets, last_actions = _step_viewer_policy_control(
-                    policy, model, data, cmd_vel, last_actions, last_targets, policy_episode_step, control_dt
+                    policy, model, data, eff_cmd_vel, last_actions, last_targets, policy_episode_step, control_dt
                 )
+                if head_scan is not None:
+                    targets[0], targets[1] = head_scan
+                    last_targets[0], last_targets[1] = head_scan
                 policy_episode_step += 1
         elif gait_demo:
             targets = compute_gait_targets(sim_time, pattern=gait)
@@ -877,6 +1005,8 @@ def run_simulation_headless(
                 policy_episode_step = 0
                 last_actions = np.zeros(8, dtype=np.float32)
                 last_targets = np.array(target_pose, dtype=np.float32)
+                if nav_ctx["scanner"] is not None:
+                    nav_ctx["scanner"].reset()
 
     state = get_robot_state(model, data)
     return {
@@ -922,6 +1052,7 @@ def run_interactive_viewer(
     track: bool = False,
     target_color: str = "yellow",
     legacy_observation_schema: Optional[Dict[str, Any]] = None,
+    use_nav: Optional[bool] = None,
 ):
     """Launch passive 3D MuJoCo viewer or fall back to headless/CLI mode."""
     if not _MUJOCO_AVAILABLE:
@@ -972,24 +1103,25 @@ def run_interactive_viewer(
             if duck_body_id != -1:
                 viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
                 viewer.cam.trackbodyid = duck_body_id
-                viewer.cam.distance = 1.2
-                viewer.cam.elevation = -18.0
+                viewer.cam.distance = 1.6
+                viewer.cam.elevation = -20.0
                 viewer.cam.azimuth = 135.0
 
-            # Render visual geoms (0: environment, 1: dynamic, 2: visual meshes)
-            # Group 3 is collision hull: keep OFF by default to eliminate semi-transparent ghosting / X-ray overlay
+            # Render visual geoms (0: environment, 1: dynamic, 2: visual meshes, 3: stairs/terrain with transparent robot hulls)
             viewer.opt.geomgroup[0] = 1
             viewer.opt.geomgroup[1] = 1
             viewer.opt.geomgroup[2] = 1
-            # Only enable group 3 for baseline model when stage >= 2 (where stairs are assigned to group 3)
-            is_v2 = "cyberduck_v2" in str(model_path).lower()
-            viewer.opt.geomgroup[3] = 0 if is_v2 else (1 if stage >= 2 else 0)
+            viewer.opt.geomgroup[3] = 1
             viewer.opt.sitegroup[2] = 1
             viewer.opt.sitegroup[4] = 0
             viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_TRANSPARENT] = 0
+            nav_ctx = _init_viewer_nav_context(model, policy, use_nav)
+            last_tof_m = _read_viewer_tof(model, data, nav_ctx)
+            _render_tof_laser(viewer, data, nav_ctx, last_tof_m)
             viewer.sync()
 
             start_wall_time = time.time()
+            sim_time = 0.0
             step_count = 0
 
             policy_mtime = 0.0
@@ -1026,17 +1158,26 @@ def run_interactive_viewer(
                             legacy_observation_schema=legacy_observation_schema,
                             require_schema=True,
                         )
+                        eff_cmd_vel, head_scan, last_tof_m = _step_viewer_nav(model, data, nav_ctx, sim_time, cmd_vel)
                         targets, last_targets, last_actions = _step_viewer_policy_control(
-                            policy, model, data, cmd_vel, last_actions, last_targets, policy_episode_step, control_dt
+                            policy, model, data, eff_cmd_vel, last_actions, last_targets, policy_episode_step, control_dt
                         )
+                        if head_scan is not None:
+                            targets[0], targets[1] = head_scan
+                            last_targets[0], last_targets[1] = head_scan
                         policy_episode_step += 1
                 elif gait_demo:
                     targets = compute_gait_targets(elapsed, pattern=gait)
+                    if step_count % decimation == 0:
+                        last_tof_m = _read_viewer_tof(model, data, nav_ctx)
                 else:
                     targets = target_qpos
+                    if step_count % decimation == 0:
+                        last_tof_m = _read_viewer_tof(model, data, nav_ctx)
 
                 apply_pd_control(model, data, targets)
                 mujoco.mj_step(model, data)
+                sim_time += dt
                 step_count += 1
 
                 if policy is not None and auto_reset and step_count % decimation == 0:
@@ -1046,14 +1187,18 @@ def run_interactive_viewer(
                         policy_episode_step = 0
                         last_actions = np.zeros(8, dtype=np.float32)
                         last_targets = np.array(target_qpos, dtype=np.float32)
+                        if nav_ctx["scanner"] is not None:
+                            nav_ctx["scanner"].reset()
                 if step_count % 10 == 0:
+                    last_tof_m = _read_viewer_tof(model, data, nav_ctx)
+                    _render_tof_laser(viewer, data, nav_ctx, last_tof_m)
                     viewer.sync()
                 if step_count % 250 == 0:
                     state = get_robot_state(model, data)
                     status_str = "ỔN ĐỊNH" if state["is_stable"] else "MẤT THĂNG BẰNG"
                     print(
                         f"\r[T={elapsed:5.1f}s] Chiều cao z={state['root_pos'][2]:.3f}m | "
-                        f"Trạng thái: {status_str} | Chạm sàn: L={state['left_touch']:.1f} N, R={state['right_touch']:.1f} N",
+                        f"Trạng thái: {status_str} | ToF={last_tof_m:.2f}m | Chạm sàn: L={state['left_touch']:.1f} N, R={state['right_touch']:.1f} N",
                         end="",
                         flush=True,
                     )
@@ -1084,6 +1229,7 @@ def run_interactive_viewer(
                 track=track,
                 target_color=target_color,
                 legacy_observation_schema=legacy_observation_schema,
+                use_nav=use_nav,
             )
             return
 
@@ -1104,6 +1250,7 @@ def run_interactive_viewer(
             track=track,
             target_color=target_color,
             legacy_observation_schema=legacy_observation_schema,
+            use_nav=use_nav,
         )
         print(f"  Tổng bước chạy      : {metrics['completed_steps']}")
         print(f"  Thời gian mô phỏng  : {metrics['sim_time']:.2f} s")
@@ -1128,6 +1275,7 @@ def run_opencv_viewer(
     track: bool = False,
     target_color: str = "yellow",
     legacy_observation_schema: Optional[Dict[str, Any]] = None,
+    use_nav: Optional[bool] = None,
 ) -> None:
     """Launch resilient 3D viewer using MuJoCo offscreen Renderer + OpenCV native window.
 
@@ -1153,23 +1301,33 @@ def run_opencv_viewer(
 
     model, data, target_qpos = _setup_viewer_scene(model_path, dt, stage, stairs, pose)
 
-    # Tracking camera
+    # Tracking camera (supports both base_link and canonical trunk_base)
     cam = mujoco.MjvCamera()
     duck_body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "base_link")
+    if duck_body_id == -1:
+        duck_body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "trunk_base")
     if duck_body_id != -1:
         cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
         cam.trackbodyid = duck_body_id
-        cam.distance = 1.3
-        cam.elevation = -18.0
+        cam.distance = 1.6
+        cam.elevation = -20.0
         cam.azimuth = 135.0
     else:
         cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-        cam.lookat[:] = [0.0, 0.0, 0.15]
-        cam.distance = 1.3
-        cam.elevation = -18.0
+        cam.lookat[:] = [0.0, 0.0, 0.20]
+        cam.distance = 1.6
+        cam.elevation = -20.0
         cam.azimuth = 135.0
 
+    scene_opt = mujoco.MjvOption()
+    mujoco.mjv_defaultOption(scene_opt)
+    scene_opt.geomgroup[0] = 1
+    scene_opt.geomgroup[1] = 1
+    scene_opt.geomgroup[2] = 1
+    scene_opt.geomgroup[3] = 1
+    scene_opt.sitegroup[2] = 1
     renderer = mujoco.Renderer(model, 480, 640)
+    nav_ctx = _init_viewer_nav_context(model, policy, use_nav)
 
     policy_mtime = 0.0
     last_reload_check = 0.0
@@ -1246,9 +1404,13 @@ def run_opencv_viewer(
                 for _ in range(steps_per_frame):
                     if policy is not None:
                         if step_count % decimation == 0:
+                            eff_cmd_vel, head_scan, _ = _step_viewer_nav(model, data, nav_ctx, sim_time, cmd_vel)
                             targets, last_targets, last_actions = _step_viewer_policy_control(
-                                policy, model, data, cmd_vel, last_actions, last_targets, policy_episode_step, control_dt
+                                policy, model, data, eff_cmd_vel, last_actions, last_targets, policy_episode_step, control_dt
                             )
+                            if head_scan is not None:
+                                targets[0], targets[1] = head_scan
+                                last_targets[0], last_targets[1] = head_scan
                             policy_episode_step += 1
                     elif gait_demo:
                         targets = compute_gait_targets(sim_time, pattern=current_gait)
@@ -1276,12 +1438,15 @@ def run_opencv_viewer(
                             policy_episode_step = 0
                             last_actions = np.zeros(8, dtype=np.float32)
                             last_targets = np.array(target_qpos, dtype=np.float32)
+                            if nav_ctx["scanner"] is not None:
+                                nav_ctx["scanner"].reset()
 
-            renderer.update_scene(data, cam)
+            renderer.update_scene(data, cam, scene_option=scene_opt)
             rgb_frame = renderer.render()
             bgr_frame = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2BGR)
 
             state = get_robot_state(model, data)
+            tof_m = _read_viewer_tof(model, data, nav_ctx)
             hud_color = (0, 255, 0) if state["is_stable"] else (0, 0, 255)
             cv2.putText(
                 bgr_frame,
@@ -1294,7 +1459,7 @@ def run_opencv_viewer(
             )
             cv2.putText(
                 bgr_frame,
-                f"SimTime: {sim_time:.2f}s | CoM Z: {state['root_pos'][2]:.3f}m | {'STABLE' if state['is_stable'] else 'FALLEN'}",
+                f"SimTime: {sim_time:.2f}s | CoM Z: {state['root_pos'][2]:.3f}m | ToF: {tof_m:.2f}m | {'STABLE' if state['is_stable'] else 'FALLEN'}",
                 (20, 60),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.5,
@@ -1518,6 +1683,7 @@ def main() -> int:
             track=args.track,
             target_color=args.target_color,
             legacy_observation_schema=legacy_schema,
+            use_nav=args.nav,
         )
         print("Kết quả mô phỏng:")
         print(f"  - Tổng số bước      : {metrics['completed_steps']}")
@@ -1542,6 +1708,7 @@ def main() -> int:
             track=args.track,
             target_color=args.target_color,
             legacy_observation_schema=legacy_schema,
+            use_nav=args.nav,
         )
     else:
         run_interactive_viewer(
@@ -1559,6 +1726,7 @@ def main() -> int:
             track=args.track,
             target_color=args.target_color,
             legacy_observation_schema=legacy_schema,
+            use_nav=args.nav,
         )
     return 0
 

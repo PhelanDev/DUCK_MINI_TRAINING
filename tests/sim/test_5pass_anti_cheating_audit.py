@@ -287,16 +287,16 @@ def test_audit_5_curriculum_cohort_success_rate():
 
 
 def test_audit_6_stair_edge_fall_detection():
-    """Audit 6: Verify stair edge-fall detection triggers when |y| > 0.44m in stair zone."""
+    """Audit 6: Verify stair edge-fall detection triggers when |y| > 0.49m in stair zone."""
     runner = ParallelSimRunner(num_envs=2, terrain_mode="stairs")
     try:
         runner.reset()
-        # Env 0: In stair zone (x = 1.50m in [1.34, 2.02]m) but fell off side edge (y = 0.46m > 0.44m)
+        # Env 0: In stair zone (x = 1.50m in [1.34, 3.06]m) but fell off side edge (y = 0.50m > 0.49m)
         runner.datas[0].qpos[0] = 1.50
-        runner.datas[0].qpos[1] = 0.46
+        runner.datas[0].qpos[1] = 0.50
         runner.datas[0].qpos[2] = 0.20
 
-        # Env 1: In stair zone (x = 1.50m) and safely centered (y = 0.15m <= 0.44m)
+        # Env 1: In stair zone (x = 1.50m) and safely centered (y = 0.15m <= 0.49m)
         runner.datas[1].qpos[0] = 1.50
         runner.datas[1].qpos[1] = 0.15
         runner.datas[1].qpos[2] = 0.20
@@ -308,7 +308,7 @@ def test_audit_6_stair_edge_fall_detection():
         _, rewards, dones, infos = runner.step(actions)
 
         # Env 0 must be edge_fallen, fallen, and done
-        assert bool(infos[0]["edge_fallen"]) is True, "Expected edge_fallen=True when |y| > 0.44m"
+        assert bool(infos[0]["edge_fallen"]) is True, "Expected edge_fallen=True when |y| > 0.49m"
         assert bool(infos[0]["fallen"]) is True
         assert bool(dones[0]) is True
 
@@ -317,13 +317,13 @@ def test_audit_6_stair_edge_fall_detection():
         assert bool(infos[1]["fallen"]) is False
         assert bool(dones[1]) is False
 
-        # Env 0 penalized by fall penalty (-5.0)
-        fall_penalty = float(runner.cfg.REWARD_WEIGHTS.get("fall_penalty", -5.0))
+        # Env 0 penalized by fall penalty
+        fall_penalty = float(runner.cfg.REWARD_WEIGHTS.get("fall_penalty", -15.0))
         assert pytest.approx(rewards[0], abs=1e-5) == infos[0]["total_reward"] + fall_penalty
 
-        # Outside stair zone (x = 0.50m < 1.34m), y = 0.46m should NOT trigger edge_fallen
+        # Outside stair zone (x = 0.50m < 1.34m), y = 0.50m should NOT trigger edge_fallen
         runner.datas[0].qpos[0] = 0.50
-        runner.datas[0].qpos[1] = 0.46
+        runner.datas[0].qpos[1] = 0.50
         runner.datas[0].qpos[2] = 0.20
         mujoco.mj_forward(runner.model, runner.datas[0])
         _, _, _, infos_outside = runner.step(actions)
@@ -576,7 +576,7 @@ def test_audit_13_four_golden_hoops_anti_vibration():
     from sim.env.env_config import _DEFAULT_CFG, compute_rewards
 
     # 1. Hoop 1: Single support & double support dwell threshold
-    assert _DEFAULT_CFG.REWARD_WEIGHTS.get("double_support_penalty") == -0.5
+    assert _DEFAULT_CFG.REWARD_WEIGHTS.get("double_support_penalty") == -1.2
     r_dwell = compute_rewards(
         base_lin_vel=np.array([0.4, 0.0, 0.0], dtype=np.float32),
         cmd_lin_vel=np.array([0.4, 0.0, 0.0], dtype=np.float32),
@@ -589,7 +589,7 @@ def test_audit_13_four_golden_hoops_anti_vibration():
         double_support_time=0.25,
     )
     assert r_dwell["tracking_lin_vel"] == 0.0, "Dwell > 0.20s must zero linear velocity reward"
-    assert r_dwell["double_support_penalty"] == -0.5, "Dwell > 0.20s must apply -0.5 penalty"
+    assert r_dwell["double_support_penalty"] == -1.2, "Dwell > 0.20s must apply -1.2 penalty"
 
     # 2. Hoop 2: Action rate (-0.10) & Joint acceleration (-0.01)
     assert _DEFAULT_CFG.REWARD_WEIGHTS.get("action_rate_penalty") == -0.10
@@ -624,8 +624,8 @@ def test_audit_13_four_golden_hoops_anti_vibration():
     )
     assert np.isclose(r_tilt["orientation_penalty"], 0.50)
 
-    # 4. Hoop 4: Floor friction >= 1.5 & Foot slip penalty (-0.8)
-    assert _DEFAULT_CFG.REWARD_WEIGHTS.get("foot_slip_penalty") == -0.8
+    # 4. Hoop 4: Floor friction >= 1.5 & Foot slip penalty (-2.5)
+    assert _DEFAULT_CFG.REWARD_WEIGHTS.get("foot_slip_penalty") == -2.5
     xml_path = Path(__file__).resolve().parents[2] / "src" / "robot" / "cyberduck_v2.xml"
     with open(xml_path, "r", encoding="utf-8") as f:
         xml_text = f.read()

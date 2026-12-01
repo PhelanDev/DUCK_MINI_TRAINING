@@ -46,7 +46,7 @@ def test_cyberduck_v2_foot_touch_sensors_and_double_support_dwell():
             assert float(d.sensordata[11]) > 0.1, f"right_foot_touch blind: {d.sensordata[11]}"
         np.testing.assert_allclose(obs[:, 33:35], 1.0)
         assert float(runner.double_support_time.min()) > 0.20
-        assert last_infos[0]["double_support_penalty"] == pytest.approx(-0.5)
+        assert last_infos[0]["double_support_penalty"] == pytest.approx(-1.2)
 
         # Lifted off the floor must read 0.0 N on both <touch> sensors
         for d in runner.datas:
@@ -122,8 +122,8 @@ def test_gait_sync_blocks_in_place_bobbing_airborne_and_dwell():
 
 
 def test_stage0_flat_lidar_filters_floor_hits():
-    """Pitching forward on flat floor must filter phantom floor strikes; inactive obstacles report d_min=None."""
-    runner = ParallelSimRunner(model_path="src/robot/cyberduck_v2.xml", num_envs=2, stage=0, terrain_mode="hurdles")
+    """Pitching forward must filter phantom floor strikes; inactive obstacles report d_min=None."""
+    runner = ParallelSimRunner(model_path="src/robot/cyberduck_v2.xml", num_envs=2, stage=2, terrain_mode="hurdles")
     try:
         runner.reset()
         theta = np.deg2rad(15.0)

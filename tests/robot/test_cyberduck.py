@@ -296,10 +296,10 @@ def test_cyberduck_v2_lightweight_collisions_curriculum_and_ground_clearance():
     )
 
     # 7. Curriculum apply_stage and ParallelSimRunner integration
-    apply_stage(model, 0)
+    apply_stage(model, 2)
     runner = ParallelSimRunner(model_path=MJCF_PATH, num_envs=2)
     try:
-        assert len(runner.obstacle_geom_ids) == 6, f"Expected 6 obstacle geom IDs, got {len(runner.obstacle_geom_ids)}"
+        assert len(runner.obstacle_geom_ids) == 16, f"Expected 16 obstacle geom IDs, got {len(runner.obstacle_geom_ids)}"
         runner.set_stage(1)
         apply_stair_stage(runner.model, 2)
     finally:

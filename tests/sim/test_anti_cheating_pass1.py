@@ -97,7 +97,7 @@ def test_trampling_in_place_no_feet_air_reward():
         feet_touchdown=feet_touchdown,
     )
     assert rew_walk["feet_air_time"] > 0.0, "Forward walking must receive positive feet_air_time reward"
-    w_feet_air = 2.0
+    w_feet_air = 4.0
     assert pytest.approx(rew_walk["feet_air_time"], abs=1e-5) == w_feet_air * (0.20 - 0.08)
 
     # 3. Batched verification: env 0 trampling, env 1 walking

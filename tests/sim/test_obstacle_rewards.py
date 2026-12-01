@@ -283,6 +283,7 @@ def test_compute_d_min_with_slalom_radii():
         model_path="src/robot/cyberduck_v2.xml",
         num_envs=1,
         decimation=1,
+        stage=2,
     )
     slalom_names = [
         "pillar_l1_left", "pillar_l1_right", "pillar_l2_center",

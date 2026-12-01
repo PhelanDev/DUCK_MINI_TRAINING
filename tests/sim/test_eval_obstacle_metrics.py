@@ -78,7 +78,7 @@ def test_has_obstacle_contact_detects_collision_and_ignores_non_obstacles():
         num_envs=2,
         num_threads=1,
         max_episode_steps=5,
-        stage=1,
+        stage=2,
         enable_auto_recovery=False,
     )
     try:

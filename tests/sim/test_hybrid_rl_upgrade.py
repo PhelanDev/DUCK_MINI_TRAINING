@@ -120,7 +120,7 @@ def test_phase_reference_gait_imitation_symmetry_and_reward():
     )
     r_match, terms_match = compute_rewards(**common, joint_pos=q_match, return_components=True)
     r_bad = compute_rewards(**common, joint_pos=q_bad)
-    assert r_match["gait_imitation"] == pytest.approx(0.6, abs=1e-5)
+    assert r_match["gait_imitation"] == pytest.approx(1.0, abs=1e-5)
     assert r_match["gait_imitation"] > r_bad["gait_imitation"]
     assert r_match["total_reward"] == pytest.approx(sum(terms_match.values()))
 

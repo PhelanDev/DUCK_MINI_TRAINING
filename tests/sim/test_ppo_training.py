@@ -1780,11 +1780,12 @@ def test_running_mean_std_clip_zero_roundtrip_and_negative_rejected(tmp_path):
 
 
 def test_train_ppo_defaults_to_stairs_and_forwards_delay_to_eval_runner(monkeypatch, tmp_path):
-    """Verify train_ppo defaults to stairs (no blind pillars) and matches max_action_delay in eval_runner."""
+    """Verify train_ppo defaults to curriculum (4 dedicated maps, hold 6) and forwards max_action_delay to eval_runner."""
     import inspect
     import tools.train.train_ppo as ppo_mod
 
-    assert inspect.signature(ppo_mod.train_ppo).parameters["terrain_mode"].default == "stairs"
+    assert inspect.signature(ppo_mod.train_ppo).parameters["terrain_mode"].default == "curriculum"
+    assert inspect.signature(ppo_mod.train_ppo).parameters["hold_iters"].default == 6
 
     created_delays = []
     orig_runner = ppo_mod.ParallelSimRunner
@@ -1808,8 +1809,8 @@ def test_train_ppo_defaults_to_stairs_and_forwards_delay_to_eval_runner(monkeypa
         device="cpu",
         verbose=False,
     )
-    assert (2, 2, "stairs") in created_delays
-    assert (1, 2, "stairs") in created_delays
+    assert (2, 2, "curriculum") in created_delays
+    assert (1, 2, "curriculum") in created_delays
     assert res["metrics"]["evaluation_protocol"]["max_action_delay"] == 2
 
 

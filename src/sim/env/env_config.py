@@ -184,27 +184,29 @@ class MicroDuck8DoFConfig:
             "tracking_ang_vel": 0.5,
             "upright": 1.5,
             "orientation_penalty": -2.0,
+            "ang_vel_xy_penalty": -0.15,
             "head_pos_penalty": -1.0,
             "torque_penalty": -0.001,
-            "joint_vel_penalty": -0.0001,
+            "joint_vel_penalty": -0.004,
             "joint_acc_penalty": -0.01,
             "action_rate_penalty": -0.10,
-            "foot_slip_penalty": -0.8,
+            "foot_slip_penalty": -2.5,
             "backward_vel_penalty": -2.0,
             "foot_contact": 1.0,
-            "double_support_penalty": -0.5,
+            "double_support_penalty": -1.2,
             "obstacle_avoidance": 0.2,
             "corridor_clearance": 0.4,
             "sigma_obs": 0.3,
-            "foot_clearance": 400.0,
-            "target_foot_height": 0.022,
-            "stumble": 0.5,
+            "foot_clearance": 250.0,
+            "target_foot_height": 0.028,
+            "foot_lift_reward": 1.4,
+            "stumble": 1.5,
             "w_centering": 1.5,
             "stair_ascent": 1.5,
             "alive_bonus": 0.05,
             "fall_penalty": -15.0,
             "standstill_penalty": -0.5,
-            "feet_air_time": 2.0,
+            "feet_air_time": 4.0,
             "emotion_tracking": 0.5,
             "sitting_pose": 2.0,
             "lying_pose": 2.0,
@@ -212,7 +214,7 @@ class MicroDuck8DoFConfig:
             "heading_penalty": -2.0,
             "leg_pose_penalty": -0.10,
             "gait_sync": 1.2,
-            "gait_imitation": 0.6,
+            "gait_imitation": 1.0,
             "forward_progress": 40.0,
             "head_ema_penalty": -0.5,
             "action_over_limit_penalty": -0.2,
@@ -467,8 +469,8 @@ def compute_reference_gait_targets(
     s = np.atleast_1d(s_b).astype(np.float32)
     c = np.atleast_1d(c_b).astype(np.float32)
 
-    l_lift = np.maximum(0.0, s)
-    r_lift = np.maximum(0.0, -s)
+    l_lift = np.square(np.maximum(0.0, s))
+    r_lift = np.square(np.maximum(0.0, -s))
     stance_roll = float(roll_amp)
     swing_roll = 0.5 * stance_roll
     l_roll = swing_roll * l_lift + stance_roll * r_lift
@@ -714,6 +716,8 @@ def compute_rewards(
     multiplicative_posture_reward: bool = False,
     head_err_ema: Optional[np.ndarray] = None,
     action_over_limit_threshold: Optional[float] = None,
+    stair_start_x: float = 1.35,
+    head_scan_active: bool = False,
 ) -> Union[
     Dict[str, Union[float, np.ndarray]],
     Tuple[Dict[str, Union[float, np.ndarray]], Dict[str, Union[float, np.ndarray]]],
@@ -961,12 +965,15 @@ def compute_rewards(
     )
     r_upright = np.exp(-grav_err_sq / 0.2)
 
-    # Orientation tilt penalty (heavily penalizes pitching forward/backward or rolling)
+    # Orientation tilt penalty & roll/pitch angular velocity damping
     r_orientation_penalty = 2.0 * np.square(grav[..., 0]) + 1.0 * np.square(grav[..., 1])
+    r_ang_vel_xy = np.square(base_ang[..., 0]) + np.square(base_ang[..., 1])
     if is_batch:
         r_orientation_penalty = np.where(is_lie, 0.0, r_orientation_penalty).astype(np.float32)
+        r_ang_vel_xy = np.where(is_lie, 0.0, r_ang_vel_xy).astype(np.float32)
     elif is_lie:
         r_orientation_penalty = 0.0
+        r_ang_vel_xy = 0.0
 
     # 4. Energy and torque minimization penalty
     r_torque_penalty = np.sum(np.square(torques), axis=-1)
@@ -1052,18 +1059,30 @@ def compute_rewards(
     else:
         r_corridor_clearance = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
 
-    # 9. Foot clearance reward & stumble penalty
+    # 9. Foot clearance reward, positive lift reward & stumble penalty
     if foot_z is not None and foot_vel_xy is not None and foot_contact_forces is not None:
-        target_h = weights.get("target_foot_height", 0.022)
+        target_h = weights.get("target_foot_height", 0.028)
         r_clearance, r_stumble = compute_foot_clearance_and_stumble(
             foot_z=foot_z,
             foot_vel_xy=foot_vel_xy,
             foot_contact_forces=foot_contact_forces,
             target_height=target_h,
         )
+        z_lift = np.asarray(foot_z, dtype=np.float32)
+        fz_abs = np.abs(np.asarray(foot_contact_forces, dtype=np.float32)[..., 2])
+        is_swing_lift = (fz_abs < 1.0).astype(np.float32)
+        lift_prog = np.clip((z_lift - 0.006) / max(float(target_h) - 0.006, 1e-4), 0.0, 1.0)
+        raw_lift = np.sum(lift_prog * is_swing_lift, axis=-1)
+        if is_batch:
+            lift_gate = (active_walk & (vel_x > 0.02) & (~is_double_dwell)).astype(np.float32)
+            r_foot_lift = (raw_lift * lift_gate * r_upright).astype(np.float32)
+        else:
+            lift_gate = 1.0 if (active_walk and float(vel_x) > 0.02 and not is_double_dwell) else 0.0
+            r_foot_lift = float(raw_lift * lift_gate * float(r_upright))
     else:
         r_clearance = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
         r_stumble = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
+        r_foot_lift = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
 
     # Foot slip penalty: penalize horizontal velocity of foot while in contact with floor
     if foot_vel_xy is not None:
@@ -1087,11 +1106,11 @@ def compute_rewards(
         y_pos = np.asarray(root_y, dtype=np.float32)
         r_centering = -2.0 * np.abs(y_pos) - 1.0 * np.abs(base_lin[..., 1])
 
-    # 10. Stair ascent elevation reward (x >= 1.35m)
+    # 10. Stair ascent elevation reward (x >= stair_start_x)
     if root_x is not None and root_z is not None:
         rx = np.asarray(root_x, dtype=np.float32)
         rz = np.asarray(root_z, dtype=np.float32)
-        stair_mask = (rx >= 1.35).astype(np.float32)
+        stair_mask = (rx >= float(stair_start_x)).astype(np.float32)
         # Baseline matches flat walking just below BASE_HEIGHT_M
         elevation_gain = np.clip(rz - (BASE_HEIGHT_M - 0.003), 0.0, 0.050)
         r_stair_ascent = stair_mask * elevation_gain * 10.0
@@ -1108,7 +1127,7 @@ def compute_rewards(
     r_emotion = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
     r_head_pos_penalty = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
 
-    if head is not None:
+    if head is not None and not head_scan_active:
         if current_emotion is not None:
             if is_batch:
                 emo_indices = np.asarray(current_emotion, dtype=np.int32).ravel()
@@ -1352,23 +1371,25 @@ def compute_rewards(
         "foot_contact": forward_gate * weights.get("foot_contact", 1.0) * r_foot_contact,
         "emotion_tracking": forward_gate * weights.get("emotion_tracking", 0.5) * r_emotion,
         "orientation_penalty": weights.get("orientation_penalty", -2.0) * r_orientation_penalty,
+        "ang_vel_xy_penalty": weights.get("ang_vel_xy_penalty", -0.15) * r_ang_vel_xy,
         "head_pos_penalty": weights.get("head_pos_penalty", -1.0) * r_head_pos_penalty,
         "torque_penalty": weights.get("torque_penalty", -0.001) * r_torque_penalty,
-        "joint_vel_penalty": weights.get("joint_vel_penalty", -0.0001) * r_joint_vel_penalty,
+        "joint_vel_penalty": weights.get("joint_vel_penalty", -0.004) * r_joint_vel_penalty,
         "joint_acc_penalty": weights.get("joint_acc_penalty", -0.01) * r_joint_acc_penalty,
         "action_rate_penalty": weights.get("action_rate_penalty", -0.10) * r_action_rate_penalty,
         "backward_vel_penalty": weights.get("backward_vel_penalty", -2.0) * r_backward_vel,
-        "foot_slip_penalty": weights.get("foot_slip_penalty", -0.8) * r_foot_slip,
+        "foot_slip_penalty": weights.get("foot_slip_penalty", -2.5) * r_foot_slip,
         "obstacle_avoidance": weights.get("obstacle_avoidance", 0.2) * r_obstacle,
         "corridor_clearance": weights.get("corridor_clearance", 0.4) * r_corridor_clearance,
-        "foot_clearance": weights.get("foot_clearance", 400.0) * r_clearance,
-        "stumble": weights.get("stumble", 0.5) * r_stumble,
+        "foot_clearance": weights.get("foot_clearance", 250.0) * r_clearance,
+        "foot_lift_reward": weights.get("foot_lift_reward", 1.4) * r_foot_lift,
+        "stumble": weights.get("stumble", 1.5) * r_stumble,
         "w_centering": weights.get("w_centering", 1.5) * r_centering if terrain_mode == "stairs" else zero_val,
         "stair_ascent": weights.get("stair_ascent", 0.0) * r_stair_ascent,
         "alive_bonus": weights.get("alive_bonus", 0.05) * r_alive,
         "standstill_penalty": weights.get("standstill_penalty", -0.5) * r_standstill,
-        "double_support_penalty": weights.get("double_support_penalty", -0.5) * r_double_support,
-        "feet_air_time": weights.get("feet_air_time", 2.0) * r_feet_air_time,
+        "double_support_penalty": weights.get("double_support_penalty", -1.2) * r_double_support,
+        "feet_air_time": weights.get("feet_air_time", 4.0) * r_feet_air_time,
         "sitting_pose": weights.get("sitting_pose", 2.0) * r_sit,
         "lying_pose": weights.get("lying_pose", 2.0) * r_lie,
         "joint_limit_penalty": limit_scale * r_joint_limit,
@@ -1392,6 +1413,7 @@ def compute_rewards(
             "tracking_ang_vel": float(r_track_ang_vel),
             "upright": float(r_upright),
             "orientation_penalty": float(r_orientation_penalty),
+            "ang_vel_xy_penalty": float(r_ang_vel_xy),
             "head_pos_penalty": float(r_head_pos_penalty),
             "torque_penalty": float(r_torque_penalty),
             "joint_vel_penalty": float(r_joint_vel_penalty),
@@ -1405,6 +1427,7 @@ def compute_rewards(
             "corridor_clearance": float(r_corridor_clearance),
             "foot_clearance": float(r_clearance),
             "rew_foot_clearance": float(r_clearance),
+            "foot_lift_reward": float(r_foot_lift),
             "stumble": float(r_stumble),
             "pen_stumble": float(r_stumble),
             "stair_ascent": float(r_stair_ascent),
@@ -1440,6 +1463,7 @@ def compute_rewards(
         "tracking_ang_vel": r_track_ang_vel.astype(np.float32),
         "upright": r_upright.astype(np.float32),
         "orientation_penalty": r_orientation_penalty.astype(np.float32),
+        "ang_vel_xy_penalty": r_ang_vel_xy.astype(np.float32),
         "head_pos_penalty": r_head_pos_penalty.astype(np.float32),
         "torque_penalty": r_torque_penalty.astype(np.float32),
         "joint_vel_penalty": r_joint_vel_penalty.astype(np.float32),
@@ -1453,6 +1477,7 @@ def compute_rewards(
         "corridor_clearance": r_corridor_clearance.astype(np.float32),
         "foot_clearance": r_clearance.astype(np.float32),
         "rew_foot_clearance": r_clearance.astype(np.float32),
+        "foot_lift_reward": r_foot_lift.astype(np.float32),
         "stumble": r_stumble.astype(np.float32),
         "pen_stumble": r_stumble.astype(np.float32),
         "stair_ascent": r_stair_ascent.astype(np.float32),

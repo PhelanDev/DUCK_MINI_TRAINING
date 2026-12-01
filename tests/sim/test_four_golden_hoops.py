@@ -266,9 +266,9 @@ def test_hoop3_orientation_and_head_pos_penalty():
 
 
 def test_hoop4_floor_friction_and_foot_slip_penalty():
-    """Vòng Kim Cô 4: Tăng ma sát sàn XML (>= 1.5) và phạt trượt bàn chân (foot_slip_penalty = -0.8)."""
+    """Vòng Kim Cô 4: Tăng ma sát sàn XML (>= 1.5) và phạt trượt bàn chân (foot_slip_penalty = -2.5)."""
     # 1. Trọng số mặc định
-    assert _DEFAULT_CFG.REWARD_WEIGHTS.get("foot_slip_penalty") == -0.8, "foot_slip_penalty weight must be -0.8"
+    assert _DEFAULT_CFG.REWARD_WEIGHTS.get("foot_slip_penalty") == -2.5, "foot_slip_penalty weight must be -2.5"
 
     # 2. Kiểm tra XML ma sát floor và foot
     xml_path = MODEL_PATH

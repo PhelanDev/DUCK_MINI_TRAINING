@@ -385,7 +385,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--rollout-steps", "--rollout", type=int, default=None, help="Số bước rollout mỗi vòng lặp (mặc định: 128)")
     p_train.add_argument("--save-interval", type=int, default=50, help="Chu kỳ lưu checkpoint định kỳ (mặc định: 50 iters)")
     p_train.add_argument("--log-interval", type=int, default=1, help="Chu kỳ in log ra màn hình (mặc định: 1 iter)")
-    p_train.add_argument("--terrain", choices=["flat", "stairs", "hurdles"], default="stairs", help="Loại giáo trình địa hình ('flat', 'stairs', 'hurdles' - mặc định: stairs)")
+    p_train.add_argument("--terrain", choices=["curriculum", "flat", "stairs", "hurdles"], default="curriculum", help="Loại giáo trình địa hình ('curriculum' 4 map riêng, 'flat', 'stairs', 'hurdles' - mặc định: curriculum)")
     p_train.add_argument("--symmetry-coef", type=float, default=None, help="Hệ số điều chuẩn đối xứng hai bên (mặc định từ train_ppo)")
     p_train.add_argument("--max-action-delay", type=int, default=None, help="Độ trễ hành động ngẫu nhiên tối đa (số bước điều khiển)")
     p_train.add_argument("--zero-cmd-prob", type=float, default=None, help="Tỷ lệ episode lấy mẫu lệnh đứng yên [0,0,0]")

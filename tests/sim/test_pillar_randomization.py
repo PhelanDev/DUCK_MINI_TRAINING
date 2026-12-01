@@ -1,25 +1,24 @@
-"""Tests for pillar randomization guaranteeing spawn clearance and passable gaps."""
+"""Tests for pillar randomization guaranteeing spawn clearance and passable gaps across 16-pillar maps."""
 
 from pathlib import Path
 import sys
 import mujoco
 import numpy as np
-import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
-from sim.env.terrain_curriculum import apply_stage, randomize_pillars
+from sim.env.terrain_curriculum import ALL_PILLAR_NAMES, apply_stage, randomize_pillars
 
 XML_V2 = Path(__file__).resolve().parents[2] / "src" / "robot" / "cyberduck_v2.xml"
 
 
 def test_randomize_pillars_respects_spawn_and_gap_safety():
     model = mujoco.MjModel.from_xml_path(str(XML_V2))
-    apply_stage(model, stage=1)
+    apply_stage(model, stage=2)
     rng = np.random.default_rng(123)
 
-    active = randomize_pillars(model, stage=1, rng=rng, density_rho=0.7, jitter_xy=0.08)
+    active = randomize_pillars(model, stage=2, rng=rng, density_rho=0.7, jitter_xy=0.08)
     assert len(active) >= 1
     for name in active:
         gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
@@ -27,7 +26,7 @@ def test_randomize_pillars_respects_spawn_and_gap_safety():
         assert pz > 0.0
         assert np.hypot(px, py) >= 0.30
 
-    # Paired L1/L3 pillars when both active must preserve passable gap >= 0.22m
+    # Paired L1/L3/L5 pillars when both active must preserve passable gap >= 0.22m
     l1_l = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "pillar_l1_left")
     l1_r = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "pillar_l1_right")
     if model.geom_pos[l1_l, 2] > 0 and model.geom_pos[l1_r, 2] > 0:
@@ -38,12 +37,12 @@ def test_randomize_pillars_respects_spawn_and_gap_safety():
 
 
 def test_randomize_pillars_multiple_seeds_and_corridor_bounds():
-    """Verify bounds, clearance, and gap across multiple stages and seeds."""
+    """Verify bounds, clearance, and gap across active obstacle stages (Stage 2 and Stage 3)."""
     model = mujoco.MjModel.from_xml_path(str(XML_V2))
 
     for seed in range(50):
         rng = np.random.default_rng(seed)
-        stage = (seed % 3) + 1  # stages 1, 2, 3
+        stage = 2 if (seed % 2 == 0) else 3
         active = randomize_pillars(
             model,
             stage=stage,
@@ -54,31 +53,25 @@ def test_randomize_pillars_multiple_seeds_and_corridor_bounds():
             min_gap_width=0.22,
         )
 
-        assert 1 <= len(active) <= 6
+        max_expected = 16 if stage == 2 else 8
+        assert 1 <= len(active) <= max_expected
 
-        # Check all pillars in model
-        for name in [
-            "pillar_l1_left",
-            "pillar_l1_right",
-            "pillar_l2_center",
-            "pillar_l3_left",
-            "pillar_l3_right",
-            "pillar_back",
-        ]:
+        for name in active:
             gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
             px, py, pz = model.geom_pos[gid]
-            if name in active:
-                assert pz > 0.0
-                assert abs(py) <= 0.45 + 1e-6
-                r = model.geom_size[gid, 0]
-                assert np.hypot(px, py) >= 0.30 - 1e-6
-            else:
-                assert pz == -0.50
+            assert pz > 0.0
+            assert abs(py) <= 1.05 + 1e-6
+            assert np.hypot(px, py) >= 0.30 - 1e-6
 
-        # Check both pairs L1 and L3
+        for name in ALL_PILLAR_NAMES:
+            if name not in active:
+                gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
+                assert model.geom_pos[gid, 2] == -0.60
+
         for l_name, r_name in [
             ("pillar_l1_left", "pillar_l1_right"),
             ("pillar_l3_left", "pillar_l3_right"),
+            ("pillar_l5_left", "pillar_l5_right"),
         ]:
             gid_l = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, l_name)
             gid_r = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, r_name)
@@ -90,23 +83,21 @@ def test_randomize_pillars_multiple_seeds_and_corridor_bounds():
 
 
 def test_randomize_pillars_stage0_or_density0_noop():
-    """Verify stage <= 0 or density_rho <= 0 returns all pillars unchanged without hiding/jitter."""
+    """Verify Stage 0 (0 pillars) returns empty and density_rho <= 0 preserves all Stage 2 pillars."""
     model = mujoco.MjModel.from_xml_path(str(XML_V2))
     rng = np.random.default_rng(42)
 
-    # stage=0
     active_s0 = randomize_pillars(model, stage=0, rng=rng, density_rho=0.8)
-    assert len(active_s0) == 6
-    for name in active_s0:
+    assert active_s0 == []
+    for name in ALL_PILLAR_NAMES:
         gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
-        assert model.geom_pos[gid, 2] == 0.15
+        assert model.geom_pos[gid, 2] == -0.60
 
-    # density_rho=0.0
-    active_d0 = randomize_pillars(model, stage=1, rng=rng, density_rho=0.0)
-    assert len(active_d0) == 6
+    active_d0 = randomize_pillars(model, stage=2, rng=rng, density_rho=0.0)
+    assert len(active_d0) == 16
     for name in active_d0:
         gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
-        assert model.geom_pos[gid, 2] == 0.15
+        assert model.geom_pos[gid, 2] == 0.28
 
 
 def test_runner_randomize_pillars_changes_positions_when_enabled():
@@ -116,8 +107,8 @@ def test_runner_randomize_pillars_changes_positions_when_enabled():
         model_path=str(XML_V2),
         num_envs=2,
         num_threads=1,
-        stage=1,
-        terrain_mode="hurdles",
+        stage=2,
+        terrain_mode="curriculum",
         randomize_pillars=True,
         pillar_density=0.85,
         pillar_jitter_xy=0.06,
@@ -139,8 +130,8 @@ def test_runner_randomize_pillars_false_preserves_exact_positions():
         model_path=str(XML_V2),
         num_envs=2,
         num_threads=1,
-        stage=1,
-        terrain_mode="hurdles",
+        stage=2,
+        terrain_mode="curriculum",
         randomize_pillars=False,
     )
     try:
@@ -154,49 +145,40 @@ def test_runner_randomize_pillars_false_preserves_exact_positions():
 def test_runner_compute_d_min_filters_submerged_pillars():
     from sim.env.run_parallel_sim import ParallelSimRunner
 
-    # V2 uses LiDAR for live distance; the geometric helper must also ignore submerged pillars.
     runner = ParallelSimRunner(
         model_path="src/robot/cyberduck_v2.xml",
         num_envs=2,
         num_threads=1,
-        stage=1,
-        terrain_mode="hurdles",
+        stage=2,
+        terrain_mode="curriculum",
         randomize_pillars=False,
     )
     try:
         assert runner.obs_dim == 37
-        # Step once with active obstacles so d_min, prev_d_min are populated with positive distances
         actions = np.zeros((2, runner.action_dim), dtype=np.float32)
-        obs, rewards, dones, infos = runner.step(actions)
+        runner.step(actions)
         assert np.all(runner.d_min > 0.0)
         assert np.all(runner.prev_d_min > 0.0)
 
-        # Before submerging, d_min is a valid float/array
         d_val = runner._compute_d_min(0)
         assert d_val is not None
 
-        # Submerge all obstacles below floor (z <= 0)
         for gid in runner.obstacle_geom_ids:
-            runner.model.geom_pos[gid, 2] = -0.50
+            runner.model.geom_pos[gid, 2] = -0.60
 
-        # Now _compute_d_min must return None since all obstacles are submerged
         assert runner._compute_d_min(0) is None
         assert runner._compute_d_min() is None
 
-        # With no active pillars, live V2 distance tracking also becomes inactive.
-        # d_min, prev_d_min, d_min_dot must be reset to 0.0 without NaN/TypeError
         obs2, rewards2, dones2, infos2 = runner.step(actions)
         assert np.all(runner.d_min == 0.0)
         assert np.all(runner.prev_d_min == 0.0)
         assert np.all(runner.d_min_dot == 0.0)
         assert not np.isnan(rewards2).any()
 
-        # Artificially corrupt tracking buffers to non-zero values
         runner.d_min[:] = 99.0
         runner.prev_d_min[:] = 99.0
         runner.d_min_dot[:] = 99.0
 
-        # reset_env(0) with submerged obstacles must reset tracking buffers to 0.0
         runner.reset_env(0)
         assert runner.d_min[0] == 0.0
         assert runner.prev_d_min[0] == 0.0
@@ -215,8 +197,8 @@ def test_train_ppo_smoke_with_randomize_pillars(tmp_path):
         max_iterations=1,
         dry_run=True,
         save_path=tmp_path / "smoke_ppo.pt",
-        start_stage=1,
-        terrain_mode="hurdles",
+        start_stage=2,
+        terrain_mode="curriculum",
         randomize_pillars=True,
         pillar_density=0.85,
         pillar_jitter=0.06,

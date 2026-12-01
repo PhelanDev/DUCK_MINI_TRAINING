@@ -164,7 +164,7 @@ def compute_locomotion_rewards_torch(
 
     sync = (1.0 - (foot_contact_binary[:, 0] - (clock_sin < 0.0).to(dt)).abs()) + (1.0 - (foot_contact_binary[:, 1] - (clock_sin >= 0.0).to(dt)).abs())
     gait_gate = ((vx > 0.02) & is_moving_cmd).to(dt) * (1.0 - is_double_dwell.to(dt)) * ((foot_contact_binary.sum(dim=-1)) > 0.0).to(dt)
-    l_lift, r_lift = torch.clamp(clock_sin, min=0.0), torch.clamp(-clock_sin, min=0.0)
+    l_lift, r_lift = torch.clamp(clock_sin, min=0.0).square(), torch.clamp(-clock_sin, min=0.0).square()
     ref_legs = torch.stack((0.09 * l_lift + 0.18 * r_lift, -0.15 - 0.38 * l_lift + 0.12 * clock_cos, 0.15 + 0.38 * l_lift, -0.18 * l_lift - 0.09 * r_lift, -0.15 - 0.38 * r_lift - 0.12 * clock_cos, 0.15 + 0.38 * r_lift), dim=-1)
     r_imit = torch.exp(-(joint_pos[:, 2:8] - ref_legs).square().sum(dim=-1) / 0.15)
 
@@ -174,21 +174,22 @@ def compute_locomotion_rewards_torch(
         "tracking_ang_vel": forward_gate * float(w.get("tracking_ang_vel", 0.5)) * torch.exp(-(base_ang_vel_body[:, 2] - cmd_yaw).square() / 0.25),
         "foot_contact": forward_gate * float(w.get("foot_contact", 1.0)) * r_fc,
         "orientation_penalty": float(w.get("orientation_penalty", -2.0)) * (2.0 * proj_grav[:, 0].square() + proj_grav[:, 1].square()),
+        "ang_vel_xy_penalty": float(w.get("ang_vel_xy_penalty", -0.15)) * (base_ang_vel_body[:, 0].square() + base_ang_vel_body[:, 1].square()),
         "head_pos_penalty": float(w.get("head_pos_penalty", -1.0)) * (joint_pos[:, 0].square() + 2.0 * joint_pos[:, 1].square()),
         "torque_penalty": float(w.get("torque_penalty", -0.001)) * torques.square().sum(dim=-1),
-        "joint_vel_penalty": float(w.get("joint_vel_penalty", -0.0001)) * joint_vel.square().sum(dim=-1),
+        "joint_vel_penalty": float(w.get("joint_vel_penalty", -0.004)) * joint_vel.square().sum(dim=-1),
         "joint_acc_penalty": float(w.get("joint_acc_penalty", -0.01)) * (joint_vel - last_joint_vel).square().sum(dim=-1),
         "action_rate_penalty": float(w.get("action_rate_penalty", -0.10)) * (actions - last_actions).square().sum(dim=-1),
         "backward_vel_penalty": float(w.get("backward_vel_penalty", -2.0)) * torch.where((vx < -0.01) & active_walk, 1.0 + 5.0 * vx.abs(), 0.0),
-        "foot_slip_penalty": float(w.get("foot_slip_penalty", -0.8)) * (foot_vel_xy.square().sum(dim=-1) * (foot_contact_binary > 0.5).to(dt)).sum(dim=-1),
+        "foot_slip_penalty": float(w.get("foot_slip_penalty", -2.5)) * (foot_vel_xy.square().sum(dim=-1) * (foot_contact_binary > 0.5).to(dt)).sum(dim=-1),
         "alive_bonus": float(w.get("alive_bonus", 0.05)) * torch.where(active_walk & (vx <= 0.02), 0.0, 1.0),
         "standstill_penalty": float(w.get("standstill_penalty", -0.5)) * torch.where((vx < 0.05) & active_walk, st_scale, 0.0),
-        "double_support_penalty": float(w.get("double_support_penalty", -0.5)) * is_double_dwell.to(dt),
-        "feet_air_time": float(w.get("feet_air_time", 2.0)) * r_air,
+        "double_support_penalty": float(w.get("double_support_penalty", -1.2)) * is_double_dwell.to(dt),
+        "feet_air_time": float(w.get("feet_air_time", 4.0)) * r_air,
         "joint_limit_penalty": -abs(float(w.get("joint_limit_penalty", -0.2))) * lim_pen.square().sum(dim=-1),
         "leg_pose_penalty": float(w.get("leg_pose_penalty", -0.10)) * (joint_pos[:, 2:8] - nom[2:8]).square().sum(dim=-1) * leg_scale,
         "gait_sync": float(w.get("gait_sync", 1.2)) * sync * gait_gate,
-        "gait_imitation": float(w.get("gait_imitation", 0.6)) * r_imit * gait_gate,
+        "gait_imitation": float(w.get("gait_imitation", 1.0)) * r_imit * gait_gate,
         "forward_progress": torch.where(active_walk, float(w.get("forward_progress", 40.0)) * eff_dx, 0.0),
         "fall_penalty": torch.where(fallen, float(w.get("fall_penalty", -15.0)), 0.0),
     }

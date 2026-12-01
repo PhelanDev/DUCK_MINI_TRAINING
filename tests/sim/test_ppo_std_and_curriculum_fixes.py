@@ -14,7 +14,7 @@ def test_train_ppo_signature_and_caps_action_std(tmp_path: Path):
     sig = inspect.signature(train_ppo)
     assert sig.parameters["max_log_std"].default == pytest.approx(-1.05)
     assert sig.parameters["entropy_coef"].default == pytest.approx(0.002)
-    assert sig.parameters["hold_iters"].default == 5
+    assert sig.parameters["hold_iters"].default == 6
 
     # ActorCritic class default remains 0.0 for existing unit test compatibility
     assert ActorCritic(obs_dim=42, action_dim=8).max_log_std == pytest.approx(0.0)

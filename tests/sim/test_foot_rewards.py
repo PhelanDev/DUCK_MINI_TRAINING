@@ -135,14 +135,20 @@ def test_mg996r_sole_clearance_and_reference_gait_contract():
     from sim.env.symmetry import mirror_actions_8
 
     cfg = MicroDuck8DoFConfig()
-    assert cfg.REWARD_WEIGHTS["target_foot_height"] == pytest.approx(0.022)
-    assert cfg.REWARD_WEIGHTS["foot_clearance"] == pytest.approx(400.0)
+    assert cfg.REWARD_WEIGHTS["target_foot_height"] == pytest.approx(0.028)
+    assert cfg.REWARD_WEIGHTS["foot_clearance"] == pytest.approx(250.0)
+    assert cfg.REWARD_WEIGHTS["foot_lift_reward"] == pytest.approx(1.4)
+    assert cfg.REWARD_WEIGHTS["ang_vel_xy_penalty"] == pytest.approx(-0.15)
+    assert cfg.REWARD_WEIGHTS["joint_vel_penalty"] == pytest.approx(-0.004)
     assert cfg.REWARD_WEIGHTS["fall_penalty"] == pytest.approx(-15.0)
     assert cfg.RESIDUAL_ACTION_SCALE["left_hip_roll"] == pytest.approx(0.38)
     assert cfg.RESIDUAL_ACTION_SCALE["left_hip_pitch"] == pytest.approx(0.55)
     assert cfg.RESIDUAL_ACTION_SCALE["left_knee_pitch"] == pytest.approx(0.65)
 
-    # Reference gait keeps swing foot level (hip_pitch + knee_pitch offset = 0) and is sagittal-symmetric
+    # Reference gait uses C1 bell curve (smooth liftoff, zero impact shock) and apex >= 0.50 rad
+    q_zero = compute_reference_gait_targets(0.0, 1.0)
+    q_liftoff = compute_reference_gait_targets(0.05, 1.0)
+    assert abs(float(q_liftoff[4] - q_zero[4])) < 0.002
     q_apex = compute_reference_gait_targets(1.0, 0.0)
     assert q_apex[4] >= 0.50  # 0.15 + >=0.35 knee lift
     assert q_apex[3] + q_apex[4] == pytest.approx(0.0, abs=1e-5)
@@ -167,15 +173,87 @@ def test_mg996r_sole_clearance_and_reference_gait_contract():
     runner = ParallelSimRunner(model_path=MODEL_PATH, num_envs=1, terrain_mode="flat", decimation=1)
     try:
         runner.reset()
-        # Synthetic swing with left foot lifted 0.022m sole clearance above floor
+        runner.datas[0].qvel[0] = 0.20
+        mujoco.mj_forward(runner.model, runner.datas[0])
+        # Synthetic swing with left foot lifted 0.028m sole clearance above floor
         runner._extract_foot_dynamics = lambda: (
-            np.array([[0.032, 0.010]], dtype=np.float32),
+            np.array([[0.038, 0.010]], dtype=np.float32),
             np.array([[[0.25, 0.0], [0.0, 0.0]]], dtype=np.float32),
             np.array([[[0.0, 0.0, 0.0], [0.0, 0.0, 6.0]]], dtype=np.float32),
         )
-        runner._compute_sole_clearance = lambda: np.array([[0.022, 0.0]], dtype=np.float32)
+        runner._compute_sole_clearance = lambda: np.array([[0.028, 0.0]], dtype=np.float32)
         _, _, _, infos = runner.step(np.zeros((1, 8), dtype=np.float32))
         assert infos[0]["reward_components"]["foot_clearance"] == pytest.approx(0.0, abs=1e-6)
+        assert infos[0]["reward_components"]["foot_lift_reward"] == pytest.approx(1.4, abs=0.05)
     finally:
         runner.close()
+
+
+def test_positive_foot_lift_reward_beats_shuffling():
+    """Crisp single-support foot lift must strictly outscore low double-support shuffling."""
+    common = dict(
+        base_lin_vel=np.array([0.20, 0.0, 0.0], dtype=np.float32),
+        cmd_lin_vel=np.array([0.20, 0.0, 0.0], dtype=np.float32),
+        base_ang_vel=np.zeros(3, dtype=np.float32),
+        cmd_ang_vel=0.0,
+        proj_gravity=np.array([0.0, 0.0, -1.0], dtype=np.float32),
+        joint_torques=np.zeros(8, dtype=np.float32),
+        joint_vel=np.zeros(8, dtype=np.float32),
+        cmd_mode=0,
+        clock_sin=0.8,
+        clock_cos=0.6,
+        delta_root_x=0.004,
+    )
+    high_lift = compute_rewards(
+        **common,
+        foot_contact=np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+        foot_z=np.array([0.026, 0.0], dtype=np.float32),
+        foot_vel_xy=np.array([[0.25, 0.0], [0.0, 0.0]], dtype=np.float32),
+        foot_contact_forces=np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 12.0]], dtype=np.float32),
+        double_support_time=0.0,
+        swing_valid=np.array([True, False]),
+    )
+    shuffle = compute_rewards(
+        **common,
+        foot_contact=np.array([1.0, 1.0, 0.0, 0.0], dtype=np.float32),
+        foot_z=np.array([0.002, 0.002], dtype=np.float32),
+        foot_vel_xy=np.array([[0.20, 0.0], [0.20, 0.0]], dtype=np.float32),
+        foot_contact_forces=np.array([[0.0, 0.0, 6.0], [0.0, 0.0, 6.0]], dtype=np.float32),
+        double_support_time=0.30,
+        swing_valid=np.array([False, False]),
+    )
+    assert high_lift["foot_lift_reward"] > 0.8
+    assert shuffle["foot_lift_reward"] == pytest.approx(0.0)
+    assert high_lift["total_reward"] > shuffle["total_reward"] + 3.0
+
+
+def test_ang_vel_xy_damping_and_tilted_lift_gating():
+    """Roll/pitch wobble is penalized cleanly and foot_lift_reward drops when torso tilts."""
+    base_kwargs = dict(
+        base_lin_vel=np.array([0.20, 0.0, 0.0], dtype=np.float32),
+        cmd_lin_vel=np.array([0.20, 0.0, 0.0], dtype=np.float32),
+        cmd_ang_vel=0.0,
+        joint_torques=np.zeros(8, dtype=np.float32),
+        joint_vel=np.zeros(8, dtype=np.float32),
+        foot_contact=np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+        foot_z=np.array([0.026, 0.0], dtype=np.float32),
+        foot_vel_xy=np.array([[0.25, 0.0], [0.0, 0.0]], dtype=np.float32),
+        foot_contact_forces=np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 12.0]], dtype=np.float32),
+        double_support_time=0.0,
+    )
+    upright_calm, terms_calm = compute_rewards(
+        **base_kwargs,
+        base_ang_vel=np.zeros(3, dtype=np.float32),
+        proj_gravity=np.array([0.0, 0.0, -1.0], dtype=np.float32),
+        return_components=True,
+    )
+    tilted_wobbly, terms_wobbly = compute_rewards(
+        **base_kwargs,
+        base_ang_vel=np.array([1.0, 1.0, 0.0], dtype=np.float32),
+        proj_gravity=np.array([0.45, 0.35, -0.82], dtype=np.float32),
+        return_components=True,
+    )
+    assert terms_calm["ang_vel_xy_penalty"] == pytest.approx(0.0)
+    assert terms_wobbly["ang_vel_xy_penalty"] == pytest.approx(-0.30, abs=1e-4)
+    assert tilted_wobbly["foot_lift_reward"] < 0.70 * upright_calm["foot_lift_reward"]
 

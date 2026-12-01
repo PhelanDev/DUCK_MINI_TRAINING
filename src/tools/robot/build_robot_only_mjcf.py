@@ -11,24 +11,6 @@ if str(REPO_ROOT) not in sys.path:
 from robot.robot_spec import MODEL_PATH, MJCF_MODEL_NAME, ROBOT_ONLY_MJCF_PATH
 
 
-WORLD_OBJECTS = {
-    "floor",
-    "pillar_l1_left",
-    "pillar_l1_right",
-    "pillar_l2_center",
-    "pillar_l3_left",
-    "pillar_l3_right",
-    "pillar_back",
-    "stair_step_1",
-    "stair_step_2",
-    "stair_step_3",
-    "stair_platform",
-    "stair_dn_1",
-    "stair_dn_2",
-    "floor_exit",
-}
-
-
 def build_robot_only_mjcf(source: Path = MODEL_PATH, output: Path = ROBOT_ONLY_MJCF_PATH) -> Path:
     tree = ET.parse(source)
     root = tree.getroot()
@@ -38,19 +20,20 @@ def build_robot_only_mjcf(source: Path = MODEL_PATH, output: Path = ROBOT_ONLY_M
     if visual is not None:
         root.remove(visual)
 
-    asset = root.find("asset")
-    if asset is not None:
-        for element in list(asset):
-            if element.tag == "texture" or (element.tag == "material" and element.get("name") == "floor_mat"):
-                asset.remove(element)
-
     worldbody = root.find("worldbody")
     if worldbody is not None:
         for element in list(worldbody):
-            if element.tag == "light":
+            if element.tag in ("light", "geom"):
                 worldbody.remove(element)
-            elif element.tag == "geom" and element.get("name") in WORLD_OBJECTS:
-                worldbody.remove(element)
+
+    asset = root.find("asset")
+    if asset is not None:
+        for element in list(asset):
+            mat_name = element.get("name") or ""
+            if element.tag == "texture":
+                asset.remove(element)
+            elif element.tag == "material" and (mat_name == "floor_mat" or mat_name.startswith("arena_")):
+                asset.remove(element)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     ET.indent(tree, space="  ")

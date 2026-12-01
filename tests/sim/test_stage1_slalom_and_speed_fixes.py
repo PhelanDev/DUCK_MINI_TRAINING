@@ -18,7 +18,7 @@ def test_lidar_d_min_dot_ignores_miss_acquisition_and_bounds_closing_speed():
     sim = ParallelSimRunner(
         model_path="src/robot/cyberduck_v2.xml",
         num_envs=1,
-        stage=1,
+        stage=2,
         terrain_mode="hurdles",
         randomize_pillars=False,
     )
@@ -205,11 +205,11 @@ def test_speed_gradient_reward_gain_doubles():
 
 
 def test_cyberduck_foot_clearance_target_matches_8cm_leg():
-    """Verify target_foot_height and foot_clearance match MG996R sole clearance (0.022m) and eliminate penalty at apex."""
+    """Verify target_foot_height and foot_clearance match MG996R sole clearance (0.028m) and eliminate penalty at apex."""
     cfg = MicroDuck8DoFConfig()
     assert "target_foot_height" in cfg.REWARD_WEIGHTS
-    assert cfg.REWARD_WEIGHTS["target_foot_height"] == pytest.approx(0.022)
-    assert cfg.REWARD_WEIGHTS["foot_clearance"] == pytest.approx(400.0)
+    assert cfg.REWARD_WEIGHTS["target_foot_height"] == pytest.approx(0.028)
+    assert cfg.REWARD_WEIGHTS["foot_clearance"] == pytest.approx(250.0)
 
     base_inputs = {
         "base_lin_vel": np.array([0.20, 0.0, 0.0], dtype=np.float32),
@@ -227,8 +227,8 @@ def test_cyberduck_foot_clearance_target_matches_8cm_leg():
     foot_vel_xy = np.array([[0.30, 0.0], [0.0, 0.0]], dtype=np.float32)
     foot_contact_forces = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 5.0]], dtype=np.float32)
 
-    # 1. Apex swing at target height 0.022m receives zero clearance penalty with default weights
-    foot_z_apex = np.array([0.022, 0.0], dtype=np.float32)
+    # 1. Apex swing at target height 0.028m receives zero clearance penalty with default weights
+    foot_z_apex = np.array([0.028, 0.0], dtype=np.float32)
     res_apex = compute_rewards(
         **base_inputs,
         foot_z=foot_z_apex,
