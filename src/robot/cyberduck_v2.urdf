@@ -52,14 +52,14 @@
       <geometry>
         <mesh filename="meshes/cyber_reactor.stl" />
       </geometry>
-      <material name="mecha_cyan_glow" />
+      <material name="mecha_carbon" />
     </visual>
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
         <mesh filename="meshes/cyber_thruster_pack.stl" />
       </geometry>
-      <material name="mecha_thruster" />
+      <material name="mecha_white" />
     </visual>
     <collision>
       <origin xyz="-0.06 0 -0.01" rpy="0 0 0" />
@@ -139,7 +139,7 @@
       <geometry>
         <mesh filename="meshes/cyber_beak.stl" />
       </geometry>
-      <material name="mecha_gold" />
+      <material name="mecha_carbon" />
     </visual>
     <collision>
       <origin xyz="0.048 0 0.012" rpy="0 0 0" />
@@ -275,7 +275,7 @@
       <geometry>
         <mesh filename="meshes/cyber_foot_left.stl" />
       </geometry>
-      <material name="mecha_gold" />
+      <material name="mecha_white" />
     </visual>
     <collision>
       <origin xyz="0.004 0 -0.004" rpy="0 0 0" />
@@ -415,7 +415,7 @@
       <geometry>
         <mesh filename="meshes/cyber_foot_right.stl" />
       </geometry>
-      <material name="mecha_gold" />
+      <material name="mecha_white" />
     </visual>
     <collision>
       <origin xyz="0.004 0 -0.004" rpy="0 0 0" />

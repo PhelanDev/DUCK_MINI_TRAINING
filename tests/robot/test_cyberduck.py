@@ -482,3 +482,20 @@ def test_cyberduck_v2_random_walking_poses_zero_trunk_collisions():
                 collisions += 1
 
     assert collisions == 0, f"Expected 0 contacts between trunk_base and thighs/head across 500 poses, got {collisions}"
+
+
+def test_cyberduck_v2_visual_meshes_match_mg996r_scale():
+    """Verify visual STLs reflect MG996R CAD extents rather than retired micro-servo shells."""
+    def stl_extents_m(filename):
+        data = open(os.path.join(MESH_DIR, filename), "rb").read()
+        (n,) = struct.unpack_from("<I", data, 80)
+        recs = np.frombuffer(
+            data[84 : 84 + n * 50],
+            dtype=[("n", "<f4", (3,)), ("v", "<f4", (3, 3)), ("a", "<u2")],
+        )
+        verts = recs["v"].reshape(-1, 3)
+        return verts.max(axis=0) - verts.min(axis=0)
+
+    assert stl_extents_m("cyber_sole_left.stl")[0] >= 0.070
+    assert stl_extents_m("cyber_helm.stl")[2] >= 0.070
+    assert stl_extents_m("cyber_thigh_left.stl")[2] >= 0.070

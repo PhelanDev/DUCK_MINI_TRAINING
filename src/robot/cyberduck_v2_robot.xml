@@ -46,8 +46,8 @@
       <site name="imu_site" pos="0.016 0.012 0.006" size="0.003" rgba="1.0 0.4 0.0 0.95" group="2" />
       <geom type="mesh" mesh="cyber_chest" material="mecha_white" class="visual" />
       <geom type="box" pos="0.008 0 -0.002" size="0.036 0.048 0.040" class="collision" />
-      <geom type="mesh" mesh="cyber_reactor" material="mecha_cyan_glow" class="visual" />
-      <geom type="mesh" mesh="cyber_thruster_pack" material="mecha_thruster" class="visual" />
+      <geom type="mesh" mesh="cyber_reactor" material="mecha_carbon" class="visual" />
+      <geom type="mesh" mesh="cyber_thruster_pack" material="mecha_white" class="visual" />
       <geom type="box" pos="-0.060 0 -0.010" size="0.022 0.048 0.042" class="collision" />
       <body name="neck" pos="0.006 0 0.028">
         <joint name="head_yaw" type="hinge" axis="0 0 1" range="-1.57 1.57" />
@@ -60,7 +60,7 @@
           <geom type="mesh" mesh="cyber_helm" material="mecha_white" class="visual" />
           <geom type="box" pos="0.015 0 0.026" size="0.038 0.042 0.026" class="collision" />
           <geom type="mesh" mesh="cyber_visor" material="mecha_cyan_glow" class="visual" />
-          <geom type="mesh" mesh="cyber_beak" material="mecha_gold" class="visual" />
+          <geom type="mesh" mesh="cyber_beak" material="mecha_carbon" class="visual" />
           <geom type="box" pos="0.048 0 0.012" size="0.012 0.032 0.010" class="collision" />
           <camera name="head_camera" pos="0.040 0 0.022" fovy="60" xyaxes="0 -1 0 0 0 1" />
           <site name="camera_site" pos="0.026 0 0.024" size="0.002" rgba="0.0 0.95 1.0 0.95" group="2" />
@@ -84,8 +84,8 @@
             <geom type="capsule" fromto="0.002 0 0.000 0.002 0 -0.048" size="0.013" class="collision" />
             <body name="left_foot" pos="0.004 0 -0.054">
               <inertial pos="0.003982 0.000000 -0.005056" mass="0.021814" diaginertia="0.00000345 0.00001101 0.00001378" />
-              <site name="left_foot_touch_site" pos="0.004 0 -0.004" size="0.043 0.025 0.007" type="box" rgba="0.0 0.9 1.0 0.45" group="2" />
-              <geom type="mesh" mesh="cyber_foot_left" material="mecha_gold" class="visual" />
+              <site name="left_foot_touch_site" pos="0.004 0 -0.004" size="0.043 0.025 0.007" type="box" rgba="0.0 0.9 1.0 0.05" group="2" />
+              <geom type="mesh" mesh="cyber_foot_left" material="mecha_white" class="visual" />
               <geom name="left_sole_geom" type="box" size="0.041 0.023 0.006" pos="0.004 0 -0.004" friction="1.5 0.01 0.0005" solref="0.005 1" solimp="0.9 0.95 0.001 0.5 2" class="collision" />
               <geom type="mesh" mesh="cyber_sole_left" material="mecha_sole_rubber" class="visual" />
             </body>
@@ -109,8 +109,8 @@
             <geom type="capsule" fromto="0.002 0 0.000 0.002 0 -0.048" size="0.013" class="collision" />
             <body name="right_foot" pos="0.004 0 -0.054">
               <inertial pos="0.003982 0.000000 -0.005056" mass="0.021814" diaginertia="0.00000345 0.00001101 0.00001378" />
-              <site name="right_foot_touch_site" pos="0.004 0 -0.004" size="0.043 0.025 0.007" type="box" rgba="0.0 0.9 1.0 0.45" group="2" />
-              <geom type="mesh" mesh="cyber_foot_right" material="mecha_gold" class="visual" />
+              <site name="right_foot_touch_site" pos="0.004 0 -0.004" size="0.043 0.025 0.007" type="box" rgba="0.0 0.9 1.0 0.05" group="2" />
+              <geom type="mesh" mesh="cyber_foot_right" material="mecha_white" class="visual" />
               <geom name="right_sole_geom" type="box" size="0.041 0.023 0.006" pos="0.004 0 -0.004" friction="1.5 0.01 0.0005" solref="0.005 1" solimp="0.9 0.95 0.001 0.5 2" class="collision" />
               <geom type="mesh" mesh="cyber_sole_right" material="mecha_sole_rubber" class="visual" />
             </body>
