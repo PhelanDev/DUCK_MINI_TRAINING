@@ -336,3 +336,47 @@ def test_curriculum_stage2_auto_engages_head_scan_and_detects_tall_pillars():
         runner.close()
 
 
+def test_curriculum_stage3_nav_planner_uses_expected_safe_distance():
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(stage=3, terrain_mode="curriculum", num_envs=1, num_threads=1)
+    try:
+        assert runner.nav_planner.cfg.safe_dist == pytest.approx(0.40)
+    finally:
+        runner.close()
+
+
+def test_stage3_curriculum_lookahead_recenters_but_flat_keeps_goal_bearing():
+    import mujoco
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    def command_at_position(terrain_mode):
+        runner = ParallelSimRunner(
+            stage=3,
+            terrain_mode=terrain_mode,
+            use_nav_planner=True,
+            num_envs=1,
+            num_threads=1,
+            nav_goal_xy=(4.5, 0.0),
+        )
+        try:
+            runner.reset()
+            d = runner.datas[0]
+            d.qpos[0:3] = [1.25, 0.45, 0.202]
+            d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+            d.qvel[:] = 0.0
+            mujoco.mj_forward(runner.model, d)
+            runner.update_nav_commands([0], lidar_obs=np.array([2.0] * 5, dtype=np.float32))
+            return runner.commands[0, :3].copy()
+        finally:
+            runner.close()
+
+    curriculum_cmd = command_at_position("curriculum")
+    assert curriculum_cmd[2] < -0.45
+    assert curriculum_cmd[1] == pytest.approx(0.0)
+
+    flat_cmd = command_at_position("flat")
+    expected_bearing = np.arctan2(-0.45, 4.5 - 1.25)
+    assert flat_cmd[2] == pytest.approx(np.clip(expected_bearing * 1.5, -0.55, 0.55))
+
+

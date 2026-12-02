@@ -83,6 +83,43 @@ def test_randomize_pillars_multiple_seeds_and_corridor_bounds():
                 assert surface_gap >= 0.22 - 1e-6
 
 
+def test_randomize_pillars_stage3_preserves_center_side_clearance():
+    model = mujoco.MjModel.from_xml_path(str(XML_V2))
+    center_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "pillar_l2_center")
+    left_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "pillar_l3_left")
+    right_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "pillar_l3_right")
+
+    for seed in range(50):
+        active = randomize_pillars(
+            model,
+            stage=3,
+            rng=np.random.default_rng(seed),
+            density_rho=0.90,
+            jitter_xy=0.06,
+        )
+
+        for name in active:
+            gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
+            px, py, pz = model.geom_pos[gid]
+            assert pz > 0
+            assert abs(py) <= 1.05 + 1e-6
+            assert np.hypot(px, py) >= 0.30 - 1e-6
+
+        px_c, py_c, pz_c = model.geom_pos[center_id]
+        px_l, py_l, pz_l = model.geom_pos[left_id]
+        px_r, py_r, pz_r = model.geom_pos[right_id]
+        r_c = model.geom_size[center_id, 0]
+        r_l = model.geom_size[left_id, 0]
+        r_r = model.geom_size[right_id, 0]
+
+        if pz_c > 0 and pz_l > 0:
+            assert abs(py_l - py_c) - (r_l + r_c) >= 0.12 - 1e-6
+            assert py_l > py_c
+        if pz_c > 0 and pz_r > 0:
+            assert abs(py_c - py_r) - (r_c + r_r) >= 0.12 - 1e-6
+            assert py_r < py_c
+
+
 def test_randomize_pillars_stage0_or_density0_noop():
     """Verify Stage 0 (0 pillars) returns empty and density_rho <= 0 preserves all Stage 2 pillars."""
     model = mujoco.MjModel.from_xml_path(str(XML_V2))

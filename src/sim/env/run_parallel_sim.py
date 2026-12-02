@@ -535,7 +535,7 @@ class ParallelSimRunner:
                 nav_planner_cfg
                 if nav_planner_cfg is not None
                 else (
-                    NavPlannerConfig(safe_dist=0.75, max_vx=0.25, max_wz=0.55)
+                    NavPlannerConfig(safe_dist=0.40, max_vx=0.25, max_wz=0.55)
                     if self.terrain_mode == "curriculum"
                     else None
                 )
@@ -789,10 +789,18 @@ class ParallelSimRunner:
             else:
                 raw_ray = self._get_lidar_ranges(env_idx)
 
+            eff_goal_xy = (
+                np.array(
+                    [min(float(goal_xy[0]), float(pos_xy[0]) + 0.85), float(goal_xy[1])],
+                    dtype=np.float32,
+                )
+                if self.terrain_mode == "curriculum" and float(goal_xy[0]) > float(pos_xy[0])
+                else goal_xy
+            )
             cmd = self.nav_planner.compute_command_from_quat(
                 pos_xy=pos_xy,
                 quat_wxyz=quat_wxyz,
-                goal_xy=goal_xy,
+                goal_xy=eff_goal_xy,
                 lidar_ranges=raw_ray,
             )
             self.commands[env_idx, :3] = cmd
