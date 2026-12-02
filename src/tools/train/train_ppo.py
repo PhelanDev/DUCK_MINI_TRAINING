@@ -402,7 +402,7 @@ def deterministic_eval_protocol(model_path, terrain_mode, obs_dim, squash_action
     """Identity of the fixed benchmark used for walking checkpoint selection."""
     path = Path(model_path).resolve()
     return {
-        "version": 2, "commands": [0.18, 0.22, 0.25], "seeds": [0, 1, 2],
+        "version": 3, "commands": [0.18, 0.22, 0.25], "seeds": [0, 1, 2],
         "friction": 1.2, "max_steps": 500, "control_dt": 0.02,
         "model_path": path.relative_to(REPO_ROOT).as_posix() if path.is_relative_to(REPO_ROOT) else str(path),
         "terrain_mode": terrain_mode, "obs_dim": obs_dim,
@@ -479,7 +479,14 @@ def evaluate_deterministic_rollout(
             runner.rng = np.random.default_rng(seed)
             obs_raw = runner.reset()
             nav_active = callable(getattr(runner, "_nav_active", None)) and bool(runner._nav_active())
-            if stand_still or not nav_active:
+            guided_curriculum = (not stand_still) and (not nav_active) and (getattr(runner, "terrain_mode", "") == "curriculum") and hasattr(runner, "ep_guided_straight")
+            if guided_curriculum:
+                runner.ep_guided_straight[0] = True
+                runner.commands[0, 0] = command
+                runner.commands[0, 1] = 0.0
+                runner.update_straight_guidance_commands([0])
+                obs_raw[0] = runner._extract_obs(0)
+            elif stand_still or not nav_active:
                 runner.commands[0] = [0.0 if stand_still else command, 0.0, 0.0]
                 obs_raw[0] = runner._extract_obs(0)
             start_x = float(runner.datas[0].qpos[0])
@@ -498,8 +505,11 @@ def evaluate_deterministic_rollout(
                     end_x = float(info["terminal_distances_x"][0])
                     break
                 end_x = float(runner.datas[0].qpos[0])
-                nav_active = callable(getattr(runner, "_nav_active", None)) and bool(runner._nav_active())
-                if stand_still or not nav_active:
+                if guided_curriculum:
+                    runner.commands[0, 0] = command
+                    runner.commands[0, 1] = 0.0
+                    obs_raw[0] = runner._extract_obs(0)
+                elif stand_still or not nav_active:
                     runner.commands[0] = [0.0 if stand_still else command, 0.0, 0.0]
                     obs_raw[0] = runner._extract_obs(0)
             distances.append(end_x - start_x)

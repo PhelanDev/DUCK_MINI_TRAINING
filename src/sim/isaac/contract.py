@@ -175,7 +175,7 @@ def compute_locomotion_rewards_torch(
     terms: Dict[str, torch.Tensor] = {
         "tracking_lin_vel": float(w.get("tracking_lin_vel", 3.0)) * r_track_lin,
         "upright": float(w.get("upright", 1.5)) * r_upright,
-        "tracking_ang_vel": forward_gate * float(w.get("tracking_ang_vel", 0.5)) * torch.exp(-(base_ang_vel_body[:, 2] - cmd_yaw).square() / 0.25),
+        "tracking_ang_vel": forward_gate * float(w.get("tracking_ang_vel", 1.5)) * torch.exp(-(base_ang_vel_body[:, 2] - cmd_yaw).square() / 0.25),
         "foot_contact": forward_gate * float(w.get("foot_contact", 1.0)) * r_fc,
         "orientation_penalty": float(w.get("orientation_penalty", -2.0)) * (2.0 * proj_grav[:, 0].square() + proj_grav[:, 1].square()),
         "ang_vel_xy_penalty": float(w.get("ang_vel_xy_penalty", -0.05)) * (base_ang_vel_body[:, 0].square() + base_ang_vel_body[:, 1].square()),

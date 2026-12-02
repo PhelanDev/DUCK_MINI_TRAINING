@@ -439,3 +439,38 @@ def test_gait_imitation_weight_and_fallback_are_point_four():
         assert compute_rewards(**args, weights=weights)["gait_imitation"] == pytest.approx(0.40)
 
 
+def test_tracking_ang_vel_weight_is_one_point_five():
+    from sim.env.env_config import MicroDuck8DoFConfig
+
+    assert MicroDuck8DoFConfig().REWARD_WEIGHTS["tracking_ang_vel"] == pytest.approx(1.5)
+
+
+def test_straight_heading_override_applies_for_turning_commands_with_scalar_batch_parity():
+    args = _pivot_reward_inputs()
+    args.update(current_yaw=np.float32(0.30), target_yaw=np.float32(0.0), cmd_ang_vel=np.float32(0.30))
+    expected = -2.0 * 0.30 ** 2
+
+    scalar, scalar_terms = compute_rewards(**args, enforce_straight_heading=True, return_components=True)
+    batch_args = {
+        key: np.stack([value, value]) if isinstance(value, np.ndarray)
+        else np.asarray([value, value], dtype=np.float32)
+        for key, value in args.items()
+    }
+    batch, batch_terms = compute_rewards(
+        **batch_args, enforce_straight_heading=True, return_components=True,
+    )
+    assert scalar["heading_penalty"] == pytest.approx(expected)
+    assert scalar_terms["heading_penalty"] == pytest.approx(expected)
+    np.testing.assert_allclose(batch["heading_penalty"], [expected, expected], atol=1e-6)
+    np.testing.assert_allclose(batch_terms["heading_penalty"], [expected, expected], atol=1e-6)
+
+    disabled = compute_rewards(**args, enforce_straight_heading=False)
+    assert disabled["heading_penalty"] == pytest.approx(0.0)
+
+    legacy_turn = compute_rewards(**args, enforce_straight_heading=None)
+    assert legacy_turn["heading_penalty"] == pytest.approx(0.0)
+    legacy_args = {**args, "cmd_ang_vel": np.float32(0.0)}
+    legacy = compute_rewards(**legacy_args, enforce_straight_heading=None)
+    assert legacy["heading_penalty"] == pytest.approx(expected)
+
+

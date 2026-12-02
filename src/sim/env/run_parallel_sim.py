@@ -10,6 +10,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import argparse
+import math
 import os
 import sys
 import time
@@ -58,6 +59,11 @@ from sim.behaviors.active_head_scanner import ActiveHeadScanner
 from sim.behaviors.self_righting import FallClassifier, FallPredictor, SelfRightingController
 from sim.behaviors.nav_planner import LidarWaypointPlanner, NavPlannerConfig
 from robot.robot_spec import MODEL_PATH, MJCF_MODEL_NAME, REPO_ROOT, SRC_ROOT
+
+
+def compute_straight_path_wz(yaw: float, root_y: float, k_psi: float = 1.5, k_y: float = 2.5, max_wz: float = 0.50) -> float:
+    wrapped_yaw = math.atan2(math.sin(float(yaw)), math.cos(float(yaw)))
+    return float(np.clip(-float(k_psi) * wrapped_yaw - float(k_y) * float(root_y), -float(max_wz), float(max_wz)))
 
 
 def resolve_v2_model_path(model_path: Union[str, Path] = MODEL_PATH) -> Path:
@@ -388,6 +394,7 @@ class ParallelSimRunner:
         self.max_episode_steps = int(max_episode_steps)
         self.episode_steps = np.zeros(self.num_envs, dtype=np.int32)
         self.ep_promo_eligible = np.ones(self.num_envs, dtype=bool)
+        self.ep_guided_straight = np.zeros(self.num_envs, dtype=bool)
         self.completed_ep_lens: deque = deque(maxlen=100)
         self.completed_distances_x: deque = deque(maxlen=100)
         self.completed_distances_y: deque = deque(maxlen=100)
@@ -545,6 +552,7 @@ class ParallelSimRunner:
         self.stand_still = bool(stand_still)
         if self.stand_still:
             self.commands[:, :] = 0.0
+            self.ep_guided_straight[:] = False
 
     def set_command_bucket_probs(self, zero_cmd_prob: float, turn_in_place_prob: float) -> None:
         """Configure fractions of episodes sampled with [0,0,0] or pure turn-in-place commands."""
@@ -715,6 +723,21 @@ class ParallelSimRunner:
         )
         return rng_m
 
+    def update_straight_guidance_commands(
+        self, env_indices: Optional[Union[List[int], np.ndarray, range]] = None
+    ) -> None:
+        if self.stand_still or self._nav_active():
+            return
+        indices = range(self.num_envs) if env_indices is None else env_indices
+        for env_idx in indices:
+            if not self.ep_guided_straight[env_idx] or self.cmd_modes[env_idx] != int(LocomotionMode.WALK):
+                continue
+            d = self.datas[env_idx]
+            self.commands[env_idx, 1] = 0.0
+            self.commands[env_idx, 2] = compute_straight_path_wz(
+                float(quat_to_yaw(d.qpos[3:7])), float(d.qpos[1])
+            )
+
     def update_nav_commands(
         self,
         env_indices: Optional[Union[List[int], np.ndarray, range]] = None,
@@ -843,6 +866,7 @@ class ParallelSimRunner:
     def reset_env(self, env_idx: int) -> np.ndarray:
         """Reset a single environment with random velocity commands."""
         self.ep_promo_eligible[env_idx] = True
+        self.ep_guided_straight[env_idx] = False
         d = self.datas[env_idx]
         mujoco.mj_resetData(self.model, d)
 
@@ -903,6 +927,12 @@ class ParallelSimRunner:
                 self.commands[env_idx, 0] = self.rng.uniform(0.18, 0.25)
                 self.commands[env_idx, 1] = self.rng.uniform(-0.03, 0.03) if self._nav_active() else 0.0
                 self.commands[env_idx, 2] = 0.0
+                if not self._nav_active():
+                    self.ep_guided_straight[env_idx] = True
+                    self.commands[env_idx, 1] = 0.0
+                    self.commands[env_idx, 2] = compute_straight_path_wz(
+                        float(quat_to_yaw(d.qpos[3:7])), float(d.qpos[1])
+                    )
             elif self.terrain_mode in ("hurdles", "stairs"):
                 self.commands[env_idx, 0] = self.rng.uniform(0.18, 0.25)
                 self.commands[env_idx, 1] = self.rng.uniform(-0.03, 0.03)
@@ -1414,11 +1444,14 @@ class ParallelSimRunner:
         else:
             self._step_subrange(np.arange(self.num_envs), target_positions)
 
+        step_commands = self.commands.copy()
         self.episode_steps += 1
 
         # 4. Extract observations, compute rewards, and check done flags
         if nav_scan_active:
             self.update_nav_commands()
+        elif np.any(self.ep_guided_straight):
+            self.update_straight_guidance_commands()
 
         next_obs = np.empty((self.num_envs, self.obs_dim), dtype=np.float32)
         for i in range(self.num_envs):
@@ -1431,12 +1464,12 @@ class ParallelSimRunner:
         base_lin_vel_body = quat_rotate_inverse(base_quat, base_lin_vel_world)
 
         cmd_lin_vel = np.zeros((self.num_envs, 3), dtype=np.float32)
-        cmd_lin_vel[:, :2] = self.commands[:, :2]
+        cmd_lin_vel[:, :2] = step_commands[:, :2]
 
         base_ang_vel_raw = np.array([d.sensordata[3:6] for d in self.datas], dtype=np.float32)
         # MuJoCo <gyro> sensor is already mounted on torso in body frame matching _extract_obs.
         base_ang_vel_body = base_ang_vel_raw
-        cmd_ang_vel = self.commands[:, 2]
+        cmd_ang_vel = step_commands[:, 2]
         if self.imu_mount_max_rad > 0.0:
             proj_grav = np.array(
                 [
@@ -1526,7 +1559,7 @@ class ParallelSimRunner:
 
         sole_clearance = self._compute_sole_clearance()
         active_walk = (
-            (self.commands[:, 0] > 0.05)
+            (step_commands[:, 0] > 0.05)
             & (self.cmd_modes != int(LocomotionMode.SIT))
             & (self.cmd_modes != int(LocomotionMode.LIE))
         )
@@ -1551,8 +1584,8 @@ class ParallelSimRunner:
             dt=self.control_dt,
             pure_pivot=(
                 (self.cmd_modes == int(LocomotionMode.WALK))
-                & (self.commands[:, 0] <= 0.05)
-                & (np.abs(self.commands[:, 2]) > 0.05)
+                & (step_commands[:, 0] <= 0.05)
+                & (np.abs(step_commands[:, 2]) > 0.05)
             ),
         )
 
@@ -1578,6 +1611,7 @@ class ParallelSimRunner:
             ).astype(np.float32)
 
         # Vectorized reward computation across all environments
+        straight_cmd = (np.abs(step_commands[:, 2]) < 0.05) | self.ep_guided_straight
         reward_dict, weighted_terms = compute_rewards(
             base_lin_vel=base_lin_vel_body,
             cmd_lin_vel=cmd_lin_vel,
@@ -1610,6 +1644,7 @@ class ParallelSimRunner:
             last_joint_vel=self.last_joint_vel,
             current_yaw=current_yaw,
             target_yaw=target_yaw,
+            enforce_straight_heading=straight_cmd,
             clock_sin=clock_sin,
             clock_cos=clock_cos,
             delta_root_x=accepted_dx,
@@ -1669,7 +1704,6 @@ class ParallelSimRunner:
         z_fallen = (root_z < z_fall_threshold)
 
         # Heading yaw termination in WALK mode when straight walking is commanded (all stages)
-        straight_cmd = np.abs(self.commands[:, 2]) < 0.05
         yaw_err = np.arctan2(np.sin(current_yaw - target_yaw), np.cos(current_yaw - target_yaw))
         yaw_limit = 1.0 if (self.curriculum_stage == 0 or not self._has_active_obstacles()) else 1.35
         yaw_fallen = is_walk & straight_cmd & (np.abs(yaw_err) > yaw_limit)

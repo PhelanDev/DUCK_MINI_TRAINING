@@ -181,7 +181,7 @@ class MicroDuck8DoFConfig:
     REWARD_WEIGHTS: Dict[str, float] = field(
         default_factory=lambda: {
             "tracking_lin_vel": 3.0,
-            "tracking_ang_vel": 0.5,
+            "tracking_ang_vel": 1.5,
             "upright": 1.5,
             "orientation_penalty": -2.0,
             "ang_vel_xy_penalty": -0.05,
@@ -718,6 +718,7 @@ def compute_rewards(
     action_over_limit_threshold: Optional[float] = None,
     stair_start_x: float = 1.35,
     head_scan_active: bool = False,
+    enforce_straight_heading: Optional[Union[bool, np.ndarray]] = None,
 ) -> Union[
     Dict[str, Union[float, np.ndarray]],
     Tuple[Dict[str, Union[float, np.ndarray]], Dict[str, Union[float, np.ndarray]]],
@@ -1259,10 +1260,16 @@ def compute_rewards(
         yaw_diff = np.arctan2(np.sin(yaw_diff), np.cos(yaw_diff))
         w_heading = weights.get("heading_penalty", -2.0)
         if is_batch:
-            straight_turn_mask = (np.abs(cmd_yaw_rate) < 0.05)
+            straight_turn_mask = (
+                (np.abs(cmd_yaw_rate) < 0.05) if enforce_straight_heading is None
+                else np.asarray(enforce_straight_heading, dtype=bool)
+            )
             r_heading = (w_heading * np.square(yaw_diff) * walk_mode_mask * straight_turn_mask).astype(np.float32)
         else:
-            straight_turn_mask = bool(np.abs(cmd_yaw_rate) < 0.05)
+            straight_turn_mask = (
+                bool(np.abs(cmd_yaw_rate) < 0.05) if enforce_straight_heading is None
+                else bool(enforce_straight_heading)
+            )
             r_heading = float(w_heading * np.square(yaw_diff)) if (walk_mode_mask and straight_turn_mask) else 0.0
 
         if d_min is not None:
@@ -1372,7 +1379,7 @@ def compute_rewards(
     raw_weighted_terms: Dict[str, Union[float, np.ndarray]] = {
         "tracking_lin_vel": weights.get("tracking_lin_vel", 3.0) * r_track_lin_vel,
         "upright": weights.get("upright", 1.5) * r_upright * upright_dwell_scale,
-        "tracking_ang_vel": forward_gate * weights.get("tracking_ang_vel", 0.5) * r_track_ang_vel,
+        "tracking_ang_vel": forward_gate * weights.get("tracking_ang_vel", 1.5) * r_track_ang_vel,
         "foot_contact": forward_gate * weights.get("foot_contact", 1.0) * r_foot_contact,
         "emotion_tracking": forward_gate * weights.get("emotion_tracking", 0.5) * r_emotion,
         "orientation_penalty": weights.get("orientation_penalty", -2.0) * r_orientation_penalty,

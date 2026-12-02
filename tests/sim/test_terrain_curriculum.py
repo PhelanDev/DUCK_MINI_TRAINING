@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 import inspect
+import math
 from unittest.mock import Mock
 import numpy as np
 import pytest
@@ -352,6 +353,126 @@ def test_curriculum_forward_bucket_is_straight_and_uniform(stage):
         assert np.all((runner.commands[:, 0] >= 0.18) & (runner.commands[:, 0] <= 0.25))
         assert np.ptp(runner.commands[:, 0]) > 0.02
         np.testing.assert_array_equal(runner.commands[:, 1:], 0.0)
+    finally:
+        runner.close()
+
+
+def test_straight_path_guidance_wraps_clamps_and_restores_signed_offsets():
+    from sim.env.run_parallel_sim import compute_straight_path_wz
+
+    wz = lambda yaw, y: compute_straight_path_wz(yaw, y, k_psi=1.5, k_y=2.5, max_wz=0.50)
+
+    assert wz(0.20, 0.0) < 0.0
+    assert wz(-0.20, 0.0) > 0.0
+    assert wz(0.0, 0.15) < 0.0
+    assert wz(0.0, -0.15) > 0.0
+    assert wz(math.pi + 0.20, 0.0) == pytest.approx(wz(-math.pi + 0.20, 0.0))
+    assert wz(10.0, 0.0) == pytest.approx(0.50)
+    assert wz(-10.0, 0.0) == pytest.approx(-0.50)
+    assert wz(0.0, 1.0) == pytest.approx(-0.50)
+    assert wz(0.0, -1.0) == pytest.approx(0.50)
+
+
+def test_straight_path_guidance_converges_without_edge_fall():
+    from sim.env.run_parallel_sim import compute_straight_path_wz
+
+    dt, v = 0.02, 0.15
+    yaw, root_y = 0.25, 0.10
+    edge_fallen = False
+    for _ in range(400):
+        wz = compute_straight_path_wz(yaw, root_y, k_psi=1.5, k_y=2.5, max_wz=0.50)
+        root_y += v * math.sin(yaw) * dt
+        yaw = math.atan2(math.sin(yaw + wz * dt), math.cos(yaw + wz * dt))
+        edge_fallen = edge_fallen or abs(root_y) > 0.49
+
+    assert not edge_fallen
+    assert abs(yaw) < 0.05
+    assert abs(root_y) < 0.05
+
+
+def test_stage1_straight_guidance_activation_and_refresh_from_pose():
+    from sim.env.run_parallel_sim import ParallelSimRunner, compute_straight_path_wz
+
+    cases = (
+        ({}, True),
+        ({"zero_cmd_prob": 1.0}, False),
+        ({"turn_in_place_prob": 1.0}, False),
+        ({"stand_still": True}, False),
+    )
+    for kwargs, expected_guided in cases:
+        runner = ParallelSimRunner(
+            num_envs=1, stage=1, terrain_mode="curriculum", num_threads=1, **kwargs,
+        )
+        try:
+            assert bool(runner.ep_guided_straight[0]) is expected_guided
+        finally:
+            runner.close()
+
+    nav_runner = ParallelSimRunner(num_envs=1, stage=2, terrain_mode="curriculum", num_threads=1)
+    try:
+        assert nav_runner._nav_active()
+        assert bool(nav_runner.ep_guided_straight[0]) is False
+    finally:
+        nav_runner.close()
+
+    runner = ParallelSimRunner(num_envs=1, stage=1, terrain_mode="curriculum", num_threads=1)
+    try:
+        for yaw, root_y in ((0.0, 0.15), (0.20, 0.0), (-0.20, 0.0)):
+            d = runner.datas[0]
+            d.qpos[1] = root_y
+            d.qpos[3:7] = [math.cos(yaw / 2.0), 0.0, 0.0, math.sin(yaw / 2.0)]
+            mujoco.mj_forward(runner.model, d)
+            runner.update_straight_guidance_commands([0])
+            assert runner.commands[0, 2] == pytest.approx(
+                compute_straight_path_wz(yaw, root_y), abs=1e-6,
+            )
+    finally:
+        runner.close()
+
+
+def test_guided_heading_penalty_and_yaw_fall_are_active_for_nonzero_guidance():
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(num_envs=1, stage=1, terrain_mode="curriculum", num_threads=1)
+    try:
+        runner._step_subrange = lambda indices, targets: None
+        runner.reset()
+        for yaw in (0.20, 1.10):
+            d = runner.datas[0]
+            d.qpos[3:7] = [math.cos(yaw / 2.0), 0.0, 0.0, math.sin(yaw / 2.0)]
+            mujoco.mj_forward(runner.model, d)
+            runner.update_straight_guidance_commands([0])
+            assert abs(runner.commands[0, 2]) >= 0.05
+            _, _, dones, infos = runner.step(np.zeros((1, 8), dtype=np.float32))
+            assert infos[0]["heading_penalty"] < 0.0
+            if abs(yaw) > 1.0:
+                assert bool(infos[0]["yaw_fallen"]) is True
+                assert bool(dones[0]) is True
+    finally:
+        runner.close()
+
+
+def test_step_reward_uses_command_active_before_guidance_refresh():
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(num_envs=1, stage=1, terrain_mode="curriculum", num_threads=1)
+    try:
+        runner.reset()
+        runner.commands[0] = [0.22, 0.0, 0.10]
+        runner.ep_guided_straight[0] = True
+
+        def drift_during_step(indices, targets):
+            d = runner.datas[0]
+            yaw = 0.20
+            d.qpos[3:7] = [math.cos(yaw / 2.0), 0.0, 0.0, math.sin(yaw / 2.0)]
+            mujoco.mj_forward(runner.model, d)
+
+        runner._step_subrange = drift_during_step
+        _, _, _, infos = runner.step(np.zeros((1, 8), dtype=np.float32))
+
+        expected = math.exp(-(0.10 ** 2) / 0.25)
+        assert infos[0]["tracking_ang_vel"] == pytest.approx(expected, abs=1e-5)
+        assert runner.commands[0, 2] != pytest.approx(0.10)
     finally:
         runner.close()
 

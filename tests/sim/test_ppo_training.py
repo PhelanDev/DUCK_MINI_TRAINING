@@ -1891,7 +1891,7 @@ def test_ppo_deterministic_evaluation_horizon_contract():
     import tools.train.train_ppo as ppo
 
     protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True)
-    assert protocol["version"] == 2
+    assert protocol["version"] == 3
     assert protocol["max_steps"] == 500
     assert inspect.signature(ppo.evaluate_deterministic_rollout).parameters["max_steps"].default == 500
     tree = ast.parse(inspect.getsource(ppo.train_ppo))
@@ -1899,6 +1899,57 @@ def test_ppo_deterministic_evaluation_horizon_contract():
                         and isinstance(node.func, ast.Name) and node.func.id == "evaluate_deterministic_rollout"]
     assert len(evaluation_calls) == 1
     assert next(kw.value.value for kw in evaluation_calls[0].keywords if kw.arg == "max_steps") == 500
+
+
+def test_deterministic_rollout_keeps_stage1_guided_commands_closed_loop():
+    import math
+    import mujoco
+    from sim.env.run_parallel_sim import ParallelSimRunner
+    from tools.train.train_ppo import ActorCritic, RunningMeanStd, evaluate_deterministic_rollout
+
+    class DriftingRunner(ParallelSimRunner):
+        def __init__(self):
+            super().__init__(num_envs=1, stage=1, terrain_mode="curriculum", decimation=1, num_threads=1)
+            self.guidance_commands = []
+            self._drift_step = 0
+
+        def _step_subrange(self, indices, targets):
+            yaw, root_y = ((0.20, 0.10), (-0.20, -0.10))[min(self._drift_step, 1)]
+            d = self.datas[0]
+            d.qpos[1] = root_y
+            d.qpos[3:7] = [math.cos(yaw / 2.0), 0.0, 0.0, math.sin(yaw / 2.0)]
+            mujoco.mj_forward(self.model, d)
+            self._drift_step += 1
+
+        def update_straight_guidance_commands(self, *args, **kwargs):
+            super().update_straight_guidance_commands(*args, **kwargs)
+            self.guidance_commands.append(self.commands[0].copy())
+
+    runner = DriftingRunner()
+    model = ActorCritic(obs_dim=37, action_dim=8, hidden_dim=8, squash_actions=True)
+    obs_rms = RunningMeanStd(shape=37)
+    try:
+        evaluate_deterministic_rollout(
+            model=model,
+            obs_rms=obs_rms,
+            model_path=REPO_ROOT / "src/robot/cyberduck_v2.xml",
+            stage=1,
+            terrain_mode="curriculum",
+            cmd_vx=0.22,
+            eval_runner=runner,
+            num_episodes=1,
+            commands=[0.22],
+            seeds=[0],
+            max_steps=2,
+        )
+        assert len(runner.guidance_commands) >= 3
+        commands = np.asarray(runner.guidance_commands[-3:])
+        np.testing.assert_allclose(commands[:, 0], 0.22, atol=1e-6)
+        np.testing.assert_allclose(commands[:, 1], 0.0, atol=1e-6)
+        assert np.all(np.abs(commands[1:, 2]) >= 0.05)
+        assert commands[1, 2] < 0.0 < commands[2, 2]
+    finally:
+        runner.close()
 
 
 @pytest.mark.parametrize("terrain_mode,expected_limit", [("curriculum", 900), ("flat", 500), ("stairs", 500)])
