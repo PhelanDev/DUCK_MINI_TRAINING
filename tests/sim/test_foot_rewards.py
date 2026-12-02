@@ -294,7 +294,7 @@ def test_foot_lift_reward_monotonic_during_dwell_and_upright_kinematic_reach():
         batch = compute_rewards(**batch_args, foot_z=np.stack([fz, fz]))
         np.testing.assert_allclose(batch["foot_lift_reward"], scalar["foot_lift_reward"], atol=1e-6)
         np.testing.assert_allclose(batch["gait_imitation"], scalar["gait_imitation"], atol=1e-6)
-        assert scalar["gait_imitation"] > 0.9, "gait_imitation must guide leg phase even during dwell"
+        assert scalar["gait_imitation"] == pytest.approx(0.40), "gait imitation must guide leg phase even during dwell"
         lifts.append(scalar["foot_lift_reward"])
         weighted_lifts.append(s_terms["foot_lift_reward"])
 
@@ -325,5 +325,117 @@ def test_foot_lift_reward_monotonic_during_dwell_and_upright_kinematic_reach():
         assert sole_clr >= 0.020, f"Max upright flat-foot clearance too low: {sole_clr:.4f}m"
     finally:
         runner.close()
+
+
+def _pivot_reward_inputs():
+    from sim.env.env_config import compute_reference_gait_targets
+
+    return dict(
+        base_lin_vel=np.zeros(3, dtype=np.float32),
+        cmd_lin_vel=np.zeros(3, dtype=np.float32),
+        base_ang_vel=np.array([0.0, 0.0, 0.30], dtype=np.float32),
+        cmd_ang_vel=0.30,
+        proj_gravity=np.array([0.0, 0.0, -1.0], dtype=np.float32),
+        joint_torques=np.zeros(8, dtype=np.float32),
+        joint_vel=np.zeros(8, dtype=np.float32),
+        joint_pos=compute_reference_gait_targets(0.8, 0.6),
+        foot_contact=np.array([0.0, 1.0], dtype=np.float32),
+        foot_z=np.array([0.022, 0.0], dtype=np.float32),
+        foot_vel_xy=np.zeros((2, 2), dtype=np.float32),
+        foot_contact_forces=np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 12.0]], dtype=np.float32),
+        swing_valid=np.array([True, False]),
+        clock_sin=0.8,
+        clock_cos=0.6,
+    )
+
+
+@pytest.mark.parametrize("cmd_x", [0.0, 0.05, np.nextafter(np.float32(0.05), np.float32(np.inf)), 0.20])
+@pytest.mark.parametrize("vel_x", [-0.08, 0.0, 0.03, 0.20])
+def test_stop_linear_reward_scalar_batch_parity(cmd_x, vel_x):
+    args = _pivot_reward_inputs()
+    args["cmd_lin_vel"][:2] = [cmd_x, 0.02]
+    args["base_lin_vel"][:2] = [vel_x, 0.05]
+    scalar = compute_rewards(**args)
+    batch = compute_rewards(**{k: np.stack([v, v]) for k, v in args.items()})
+    cmd_x, vel_x = args["cmd_lin_vel"][0], args["base_lin_vel"][0]
+    expected = (-2.0 * abs(vel_x - cmd_x) if cmd_x <= np.float32(0.05) else
+                2.0 * min(vel_x, cmd_x + 0.05) if vel_x >= 0.0 else 4.0 * vel_x)
+    expected -= 0.5 * float((args["base_lin_vel"][1] - args["cmd_lin_vel"][1]) ** 2)
+    assert scalar["tracking_lin_vel"] == pytest.approx(expected, abs=1e-7)
+    np.testing.assert_allclose(batch["tracking_lin_vel"], scalar["tracking_lin_vel"], atol=1e-7)
+    assert batch["tracking_lin_vel"].dtype == np.float32
+
+
+@pytest.mark.parametrize("yaw_rate, mode, stepping", [
+    (0.30, 0, True), (-0.30, 0, False), (0.0, 0, False),
+    (0.05, 0, False), (np.nextafter(np.float32(0.05), np.float32(np.inf)), 0, True),
+    (0.30, 1, False), (0.30, 2, False),
+])
+def test_pivot_progress_unlocks_stepping_scalar_batch(yaw_rate, mode, stepping):
+    args = _pivot_reward_inputs()
+    args["base_ang_vel"][2] = yaw_rate
+    args["cmd_mode"] = mode
+    scalar = compute_rewards(**args)
+    batch = compute_rewards(**{k: np.stack([v, v]) for k, v in args.items()})
+    for key in ("foot_contact", "gait_sync", "foot_lift_reward"):
+        assert (scalar[key] > 0.0) == stepping, key
+        np.testing.assert_allclose(batch[key], scalar[key], atol=1e-6)
+    assert scalar["gait_imitation"] == 0.0
+
+
+@pytest.mark.parametrize("contact, swing", [([0.0, 1.0], [False, False]), ([0.0, 0.0], [True, True]), ([1.0, 1.0], [True, True])])
+def test_pivot_contact_and_sync_keep_valid_swing_gate(contact, swing):
+    args = _pivot_reward_inputs()
+    args["foot_contact"] = np.array(contact, dtype=np.float32)
+    args["swing_valid"] = np.array(swing)
+    scalar = compute_rewards(**args)
+    batch = compute_rewards(**{k: np.stack([v, v]) for k, v in args.items()})
+    for key in ("foot_contact", "gait_sync"):
+        assert scalar[key] == 0.0
+        np.testing.assert_array_equal(batch[key], 0.0)
+
+
+def test_pivot_forward_drift_does_not_unlock_gait_imitation():
+    args = _pivot_reward_inputs()
+    args["base_lin_vel"][0] = 0.10
+    assert compute_rewards(**args)["gait_imitation"] == 0.0
+
+
+@pytest.mark.parametrize("cmd_yaw", [0.05, -0.05, np.nextafter(np.float32(0.05), np.float32(np.inf)), -0.30])
+def test_pivot_command_deadband_scalar_batch_parity(cmd_yaw):
+    args = _pivot_reward_inputs()
+    args["cmd_ang_vel"] = np.float32(cmd_yaw)
+    args["base_ang_vel"][2] = np.copysign(0.30, cmd_yaw)
+    scalar = compute_rewards(**args)
+    batch = compute_rewards(**{k: np.stack([v, v]) for k, v in args.items()})
+    for key in ("foot_contact", "gait_sync", "foot_lift_reward"):
+        assert (scalar[key] > 0.0) == (abs(np.float32(cmd_yaw)) > np.float32(0.05))
+        np.testing.assert_allclose(batch[key], scalar[key], atol=1e-6)
+
+
+@pytest.mark.parametrize("mode", [1, 2])
+def test_stop_speed_penalty_is_disabled_for_sit_and_lie(mode):
+    args = _pivot_reward_inputs()
+    args["cmd_mode"] = mode
+    args["base_lin_vel"][0] = 0.10
+    assert compute_rewards(**args)["tracking_lin_vel"] == 0.0
+
+
+@pytest.mark.parametrize("head_scan_active", [False, True])
+def test_planner_yaw_tracking_keeps_full_reward_near_obstacle(head_scan_active):
+    args = _pivot_reward_inputs()
+    reward = compute_rewards(**args, d_min=0.10, head_scan_active=head_scan_active)
+    assert reward["tracking_ang_vel"] == pytest.approx(1.0 if head_scan_active else 0.10)
+
+
+def test_gait_imitation_weight_and_fallback_are_point_four():
+    from sim.env.env_config import MicroDuck8DoFConfig
+
+    args = _pivot_reward_inputs()
+    args["cmd_lin_vel"][0] = 0.20
+    args["base_lin_vel"][0] = 0.15
+    assert MicroDuck8DoFConfig().REWARD_WEIGHTS["gait_imitation"] == 0.40
+    for weights in (None, {}):
+        assert compute_rewards(**args, weights=weights)["gait_imitation"] == pytest.approx(0.40)
 
 

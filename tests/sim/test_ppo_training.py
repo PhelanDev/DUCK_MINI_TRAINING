@@ -1504,6 +1504,15 @@ def test_evaluate_deterministic_rollout_preserves_nav_planner_commands(monkeypat
             runner.commands[0] = [0.20, 0.0, 0.45]
 
         monkeypatch.setattr(runner, "update_nav_commands", fake_nav)
+        original_reset = runner.reset
+
+        def reset_with_nav_command():
+            obs = original_reset()
+            fake_nav()
+            obs[0] = runner._extract_obs(0)
+            return obs
+
+        monkeypatch.setattr(runner, "reset", reset_with_nav_command)
         model = ActorCritic(obs_dim=37, action_dim=8, hidden_dim=64, critic_obs_dim=48)
         rms = RunningMeanStd(shape=37, clip=10.0)
         orig_norm = rms.normalize
@@ -1517,7 +1526,8 @@ def test_evaluate_deterministic_rollout_preserves_nav_planner_commands(monkeypat
             model=model, obs_rms=rms, model_path=runner.model_path,
             stage=2, terrain_mode="curriculum", max_steps=5, num_episodes=1, eval_runner=runner,
         )
-        assert any(abs(float(cmd[2]) - 0.45) < 1e-5 for cmd in observed_cmds[1:]), (
+        assert observed_cmds
+        assert all(np.allclose(cmd, [0.20, 0.0, 0.45], atol=1e-5) for cmd in observed_cmds), (
             f"Expected planner wz=0.45 preserved in policy input obs, got {observed_cmds}"
         )
     finally:
@@ -1873,5 +1883,123 @@ def test_train_ppo_defaults_to_stairs_and_forwards_delay_to_eval_runner(monkeypa
     assert (2, 2, "curriculum") in created_delays
     assert (1, 2, "curriculum") in created_delays
     assert res["metrics"]["evaluation_protocol"]["max_action_delay"] == 2
+
+
+def test_ppo_deterministic_evaluation_horizon_contract():
+    import ast
+    import inspect
+    import tools.train.train_ppo as ppo
+
+    protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True)
+    assert protocol["version"] == 2
+    assert protocol["max_steps"] == 500
+    assert inspect.signature(ppo.evaluate_deterministic_rollout).parameters["max_steps"].default == 500
+    tree = ast.parse(inspect.getsource(ppo.train_ppo))
+    evaluation_calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name) and node.func.id == "evaluate_deterministic_rollout"]
+    assert len(evaluation_calls) == 1
+    assert next(kw.value.value for kw in evaluation_calls[0].keywords if kw.arg == "max_steps") == 500
+
+
+@pytest.mark.parametrize("terrain_mode,expected_limit", [("curriculum", 900), ("flat", 500), ("stairs", 500)])
+def test_ppo_training_episode_horizon_is_explicit_and_local(terrain_mode, expected_limit):
+    import ast
+    import inspect
+    import tools.train.train_ppo as ppo
+
+    tree = ast.parse(inspect.getsource(ppo.train_ppo))
+    training_runner = next(node.value for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                           and any(isinstance(target, ast.Name) and target.id == "runner" for target in node.targets))
+    limits = [kw.value for kw in training_runner.keywords if kw.arg == "max_episode_steps"]
+    assert len(limits) == 1, "Training must explicitly select its episode horizon"
+    expression = ast.Expression(body=limits[0])
+    assert eval(compile(expression, "<training horizon>", "eval"), {"terrain_mode": terrain_mode}) == expected_limit
+    assert inspect.signature(ppo.ParallelSimRunner).parameters["max_episode_steps"].default == 500
+
+
+@pytest.mark.parametrize("nav_state,stand_still,expected", [
+    (True, False, [0.20, 0.0, 0.45]),
+    (False, False, [0.18, 0.0, 0.0]),
+    (None, False, [0.18, 0.0, 0.0]),
+    (True, True, [0.0, 0.0, 0.0]),
+])
+def test_ppo_eval_step_zero_command_contract(nav_state, stand_still, expected):
+    from types import SimpleNamespace
+    from tools.train.train_ppo import ActorCritic, RunningMeanStd, evaluate_deterministic_rollout
+
+    commands_seen = []
+    policy_obs = []
+
+    class EvalRunner:
+        num_envs = 1
+        curriculum_stage = 2
+        rng = np.random.default_rng(42)
+        friction_range = (1.1, 1.6)
+        commands = np.zeros((1, 3), dtype=np.float32)
+        datas = [SimpleNamespace(qpos=np.zeros(3))]
+
+        def reset(self):
+            self.commands[0] = [0.20, 0.0, 0.45]
+            return self._extract_obs(0)[None, :]
+
+        def _extract_obs(self, index):
+            obs = np.zeros(37, dtype=np.float32)
+            obs[6:9] = self.commands[index]
+            return obs
+
+        def step_arrays(self, actions):
+            commands_seen.append(self.commands[0].copy())
+            return self._extract_obs(0)[None, :], np.ones(1), np.zeros(1, dtype=bool), {}
+
+    runner = EvalRunner()
+    # A non-callable legacy attribute must also behave as navigation inactive.
+    runner._nav_active = (lambda: np.bool_(nav_state)) if nav_state is not None else True
+    model = ActorCritic(obs_dim=37, action_dim=8, hidden_dim=16)
+    rms = RunningMeanStd(shape=37)
+    original_normalize = rms.normalize
+
+    def record_normalize(obs):
+        policy_obs.append(obs[0, 6:9].copy())
+        return original_normalize(obs)
+
+    rms.normalize = record_normalize
+    evaluate_deterministic_rollout(model, rms, "unused.xml", stage=2, stand_still=stand_still,
+                                   max_steps=3, num_episodes=1, commands=[0.18], eval_runner=runner)
+    assert len(commands_seen) == len(policy_obs) == 3
+    for command in commands_seen + policy_obs:
+        np.testing.assert_allclose(command, expected, atol=1e-6)
+
+
+def test_ppo_rollout_logs_accumulated_terminal_reasons(monkeypatch, tmp_path, capsys):
+    import tools.train.train_ppo as ppo
+
+    original_runner = ppo.ParallelSimRunner
+
+    class DiagnosticRunner(original_runner):
+        def __init__(self, *args, **kwargs):
+            self.steps_seen = 0
+            super().__init__(*args, **kwargs)
+
+        def step_arrays(self, actions):
+            obs, rewards, dones, info = super().step_arrays(actions)
+            # Distinct per-step counts expose overwrites and cross-iteration leaks.
+            multiplier = self.steps_seen % 2 + 1
+            info["terminal_reason_counts"] = {
+                "z": multiplier, "tilt": 2 * multiplier, "yaw": 3 * multiplier,
+                "edge": 4 * multiplier, "corridor": 5 * multiplier,
+            }
+            self.steps_seen += 1
+            return obs, rewards, dones, info
+
+        def get_success_rate(self, min_distance_x):
+            return 0.625
+
+    monkeypatch.setattr(ppo, "ParallelSimRunner", DiagnosticRunner)
+    monkeypatch.setattr(ppo, "next_stage", lambda **kw: (kw["stage"], 0))
+    ppo.train_ppo(num_envs=1, rollout_steps=2, max_iterations=2, dry_run=True, device="cpu",
+                  save_path=tmp_path / "diagnostics_ppo.pt", log_interval=1)
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[Iteration ")]
+    assert len(lines) == 2
+    assert all("| Succ: 62% | Fail(z/t/y/e/c): 3/6/9/12/15" in line for line in lines)
 
 

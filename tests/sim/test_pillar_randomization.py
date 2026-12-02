@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import mujoco
 import numpy as np
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
@@ -205,3 +206,140 @@ def test_train_ppo_smoke_with_randomize_pillars(tmp_path):
         verbose=False,
     )
     assert res["success"] is True
+
+
+@pytest.fixture
+def ppo_reset_probe(monkeypatch, tmp_path):
+    """Record full-reset observation handoffs without replacing simulator behavior."""
+    from types import SimpleNamespace
+    import tools.train.train_ppo as ppo
+
+    events = []
+    pillar_calls = []
+
+    class ProbeRunner(ppo.ParallelSimRunner):
+        def __init__(self, *args, **kwargs):
+            self.recording = False
+            self.in_full_reset = False
+            self.steps_seen = 0
+            super().__init__(*args, **kwargs)
+            self.recording = True
+
+        def reset(self, *args, **kwargs):
+            self.in_full_reset = True
+            try:
+                obs = super().reset(*args, **kwargs)
+            finally:
+                self.in_full_reset = False
+            if self.recording:
+                events.append(("reset", self.steps_seen, obs.copy()))
+            return obs
+
+        def randomize_stage_pillars(self):
+            if self.recording:
+                pillar_calls.append((self.steps_seen, self.in_full_reset))
+            return super().randomize_stage_pillars()
+
+        def get_privileged_obs(self, *args, **kwargs):
+            obs = super().get_privileged_obs(*args, **kwargs)
+            if self.recording:
+                events.append(("critic_raw", None, obs.copy()))
+            return obs
+
+        def step_arrays(self, actions):
+            self.steps_seen += 1
+            return super().step_arrays(actions)
+
+        def set_stage(self, stage):
+            super().set_stage(stage)
+            if self.recording:
+                events.append(("set_stage", stage, None))
+
+    class ProbeRMS(ppo.RunningMeanStd):
+        def update(self, obs):
+            events.append(("actor_update" if self.shape == (37,) else "critic_update", None, obs.copy()))
+            return super().update(obs)
+
+        def normalize(self, obs):
+            result = super().normalize(obs)
+            events.append(("actor_norm" if self.shape == (37,) else "critic_norm", None, result.copy()))
+            return result
+
+    original_action_and_value = ppo.ActorCritic.get_action_and_value
+
+    def record_rollout(self, obs, *args, **kwargs):
+        if kwargs.get("return_pre_tanh"):
+            events.append(("rollout", obs.detach().cpu().numpy().copy(),
+                           kwargs["critic_obs"].detach().cpu().numpy().copy()))
+        return original_action_and_value(self, obs, *args, **kwargs)
+
+    monkeypatch.setattr(ppo, "ParallelSimRunner", ProbeRunner)
+    monkeypatch.setattr(ppo, "RunningMeanStd", ProbeRMS)
+    monkeypatch.setattr(ppo.ActorCritic, "get_action_and_value", record_rollout)
+    monkeypatch.setattr(ppo, "next_stage", lambda **kw: (kw["stage"], 0))
+
+    def run(**kwargs):
+        options = dict(num_envs=1, rollout_steps=1, max_iterations=1, dry_run=True,
+                       save_path=tmp_path / "lifecycle_ppo.pt", start_stage=2,
+                       terrain_mode="curriculum", randomize_pillars=True,
+                       symmetry_coef=0.0, verbose=False, device="cpu")
+        options.update(kwargs)
+        return ppo.train_ppo(**options)
+
+    return SimpleNamespace(run=run, events=events, pillar_calls=pillar_calls)
+
+
+def _assert_reset_observations_rebuilt(events):
+    for index, event in enumerate(events):
+        if event[0] != "reset":
+            continue
+        handoff = events[index:index + 6]
+        assert [item[0] for item in handoff] == [
+            "reset", "critic_raw", "actor_update", "critic_update", "actor_norm", "critic_norm",
+        ]
+        np.testing.assert_array_equal(handoff[0][2], handoff[2][2])
+        np.testing.assert_array_equal(handoff[1][2], handoff[3][2])
+        if index + 6 < len(events) and events[index + 6][0] == "rollout":
+            np.testing.assert_array_equal(events[index + 6][1], handoff[4][2])
+            np.testing.assert_array_equal(events[index + 6][2], handoff[5][2])
+
+
+@pytest.mark.parametrize("iterations,enabled,stage,expected_resets", [
+    (1, True, 2, [0]),
+    (20, True, 2, [0]),
+    (21, True, 2, [0, 20]),
+    (41, True, 2, [0, 20, 40]),
+    (21, False, 2, [0]),
+    (21, True, 0, [0]),
+])
+def test_train_ppo_pillar_reset_cadence(ppo_reset_probe, iterations, enabled, stage, expected_resets):
+    probe = ppo_reset_probe
+    probe.run(max_iterations=iterations, randomize_pillars=enabled, start_stage=stage)
+    assert [event[1] for event in probe.events if event[0] == "reset"] == expected_resets
+    assert all(in_reset for _, in_reset in probe.pillar_calls), "Pillars moved outside a full reset"
+    _assert_reset_observations_rebuilt(probe.events)
+
+
+def test_train_ppo_pillar_reset_cadence_is_relative_to_resume(ppo_reset_probe):
+    probe = ppo_reset_probe
+    probe.run(max_iterations=6)
+    probe.events.clear()
+    probe.pillar_calls.clear()
+    result = probe.run(max_iterations=21, resume=True)
+    assert result["iterations"] == 27
+    assert [event[1] for event in probe.events if event[0] == "reset"] == [0, 20]
+    assert all(in_reset for _, in_reset in probe.pillar_calls)
+    _assert_reset_observations_rebuilt(probe.events)
+
+
+def test_train_ppo_pillar_stage_promotion_resets_and_rebuilds(ppo_reset_probe, monkeypatch):
+    import tools.train.train_ppo as ppo
+
+    probe = ppo_reset_probe
+    monkeypatch.setattr(ppo, "next_stage", lambda **kw: (2, 0))
+    probe.run(start_stage=1, max_iterations=2)
+    promotion_index = next(i for i, event in enumerate(probe.events) if event[0] == "set_stage")
+    assert probe.events[promotion_index + 1][0] == "reset"
+    assert [event[1] for event in probe.events if event[0] == "reset"] == [0, 1]
+    assert all(in_reset for _, in_reset in probe.pillar_calls)
+    _assert_reset_observations_rebuilt(probe.events)

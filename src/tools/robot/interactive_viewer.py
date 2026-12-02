@@ -870,8 +870,10 @@ def _step_viewer_nav(
 
     head_yaw = float(data.sensordata[12]) if len(data.sensordata) > 13 else 0.0
     head_pitch = float(data.sensordata[13]) if len(data.sensordata) > 13 else 0.0
-    nav_ctx["scanner"].update(head_yaw, head_pitch, tof_m, sim_time_s)
-    rays = nav_ctx["scanner"].get_virtual_rays(sim_time_s)
+    pos_xy = np.asarray(data.qpos[:2], dtype=np.float32)
+    yaw = float(quat_to_yaw(data.qpos[3:7]))
+    nav_ctx["scanner"].update(head_yaw, head_pitch, tof_m, sim_time_s, pos_xy=pos_xy, yaw=yaw)
+    rays = nav_ctx["scanner"].get_virtual_rays(sim_time_s, pos_xy=pos_xy, yaw=yaw)
     nav_cmd = nav_ctx["planner"].compute_command_from_quat(
         pos_xy=np.asarray(data.qpos[:2], dtype=np.float32),
         quat_wxyz=np.asarray(data.qpos[3:7], dtype=np.float32),

@@ -139,7 +139,8 @@ def compute_locomotion_rewards_torch(
     cmd_x, cmd_y, cmd_yaw = commands[:, 0], commands[:, 1], commands[:, 2]
     active_walk = cmd_x > 0.05
 
-    r_track_lin = torch.where(vx >= 0.0, 2.0 * torch.minimum(vx, cmd_x + 0.05), 4.0 * vx) - 0.5 * (vy - cmd_y).square()
+    fwd_reward = torch.where(active_walk, torch.where(vx >= 0.0, 2.0 * torch.minimum(vx, cmd_x + 0.05), 4.0 * vx), -2.0 * (vx - cmd_x).abs())
+    r_track_lin = fwd_reward - 0.5 * (vy - cmd_y).square()
     is_double_dwell = (double_support_time > 0.12 + 1e-6) & active_walk if double_support_time is not None else torch.zeros_like(active_walk)
     r_track_lin = torch.where(is_double_dwell, torch.minimum(r_track_lin, torch.zeros_like(r_track_lin)), r_track_lin)
 
@@ -151,9 +152,11 @@ def compute_locomotion_rewards_torch(
     r_upright = torch.exp(-(proj_grav[:, 0].square() + proj_grav[:, 1].square() + (proj_grav[:, 2] + 1.0).square()) / 0.2) * upright_scale
 
     is_moving_cmd = (commands[:, :2].norm(dim=-1) + cmd_yaw.abs()) > 0.05
+    turn_cmd = (cmd_x <= 0.05) & (cmd_yaw.abs() > 0.05)
+    turn_progress = turn_cmd & (base_ang_vel_body[:, 2].abs() > 0.05) & (base_ang_vel_body[:, 2] * cmd_yaw > 0.0)
     num_c = (foot_contact_binary > 0.0).sum(dim=-1)
-    r_fc = torch.where(is_moving_cmd, (num_c == 1).to(dt) * (vx > 0.02).to(dt), (num_c == 2).to(dt) * 0.5)
-    r_fc = torch.where(is_moving_cmd & (vx < -1e-4), 0.0, r_fc)
+    r_fc = torch.where(is_moving_cmd, (num_c == 1).to(dt) * ((vx > 0.02) | turn_progress).to(dt), (num_c == 2).to(dt) * 0.5)
+    r_fc = torch.where(is_moving_cmd & (vx < -1e-4) & ~turn_progress, 0.0, r_fc)
     r_air = (torch.clamp(feet_air_time - 0.08, 0.0, 0.40) * feet_touchdown).sum(dim=-1) * (commands[:, :2].norm(dim=-1) > 0.05).to(dt) * (vx > 0.02).to(dt)
 
     nom = torch.tensor(ISAAC_CONTRACT.nominal_joint_pos, dtype=dt, device=dev)
@@ -163,8 +166,8 @@ def compute_locomotion_rewards_torch(
     leg_scale = torch.where(active_walk & (vx > 0.05) & (delta_root_x > 0.0), 0.25, 1.0)
 
     sync = (1.0 - (foot_contact_binary[:, 0] - (clock_sin < 0.0).to(dt)).abs()) + (1.0 - (foot_contact_binary[:, 1] - (clock_sin >= 0.0).to(dt)).abs())
-    imit_gate = ((vx > 0.02) & is_moving_cmd).to(dt) * ((foot_contact_binary.sum(dim=-1)) > 0.0).to(dt)
-    gait_gate = imit_gate * (1.0 - is_double_dwell.to(dt))
+    imit_gate = ((vx > 0.02) & active_walk).to(dt) * ((foot_contact_binary.sum(dim=-1)) > 0.0).to(dt)
+    gait_gate = ((vx > 0.02) | turn_progress).to(dt) * is_moving_cmd.to(dt) * (num_c > 0).to(dt) * (1.0 - is_double_dwell.to(dt))
     l_lift, r_lift = torch.clamp(clock_sin, min=0.0).square(), torch.clamp(-clock_sin, min=0.0).square()
     ref_legs = torch.stack((0.09 * l_lift + 0.18 * r_lift, -0.15 - 0.52 * l_lift + 0.12 * clock_cos, 0.15 + 0.52 * l_lift, -0.18 * l_lift - 0.09 * r_lift, -0.15 - 0.52 * r_lift - 0.12 * clock_cos, 0.15 + 0.52 * r_lift), dim=-1)
     r_imit = torch.exp(-(joint_pos[:, 2:8] - ref_legs).square().sum(dim=-1) / 0.15)
@@ -190,7 +193,7 @@ def compute_locomotion_rewards_torch(
         "joint_limit_penalty": -abs(float(w.get("joint_limit_penalty", -0.2))) * lim_pen.square().sum(dim=-1),
         "leg_pose_penalty": float(w.get("leg_pose_penalty", -0.10)) * (joint_pos[:, 2:8] - nom[2:8]).square().sum(dim=-1) * leg_scale,
         "gait_sync": float(w.get("gait_sync", 1.2)) * sync * gait_gate,
-        "gait_imitation": float(w.get("gait_imitation", 1.0)) * r_imit * imit_gate,
+        "gait_imitation": float(w.get("gait_imitation", 0.40)) * r_imit * imit_gate,
         "forward_progress": torch.where(active_walk, float(w.get("forward_progress", 40.0)) * eff_dx, 0.0),
         "fall_penalty": torch.where(fallen, float(w.get("fall_penalty", -15.0)), 0.0),
     }

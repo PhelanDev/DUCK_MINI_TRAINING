@@ -402,8 +402,8 @@ def deterministic_eval_protocol(model_path, terrain_mode, obs_dim, squash_action
     """Identity of the fixed benchmark used for walking checkpoint selection."""
     path = Path(model_path).resolve()
     return {
-        "version": 1, "commands": [0.18, 0.22, 0.25], "seeds": [0, 1, 2],
-        "friction": 1.2, "max_steps": 250, "control_dt": 0.02,
+        "version": 2, "commands": [0.18, 0.22, 0.25], "seeds": [0, 1, 2],
+        "friction": 1.2, "max_steps": 500, "control_dt": 0.02,
         "model_path": path.relative_to(REPO_ROOT).as_posix() if path.is_relative_to(REPO_ROOT) else str(path),
         "terrain_mode": terrain_mode, "obs_dim": obs_dim,
         "squash_actions": bool(squash_actions), "mode": "walk",
@@ -437,7 +437,7 @@ def evaluate_deterministic_rollout(
     stage: int,
     terrain_mode: str = "curriculum",
     stand_still: bool = False,
-    max_steps: int = 250,
+    max_steps: int = 500,
     device: Union[str, torch.device] = "cpu",
     cmd_vx: Optional[float] = None,
     eval_runner: Optional[ParallelSimRunner] = None,
@@ -478,8 +478,10 @@ def evaluate_deterministic_rollout(
         for command, seed in zip(commands, seeds):
             runner.rng = np.random.default_rng(seed)
             obs_raw = runner.reset()
-            runner.commands[0] = [0.0 if stand_still else command, 0.0, 0.0]
-            obs_raw[0] = runner._extract_obs(0)
+            nav_active = callable(getattr(runner, "_nav_active", None)) and bool(runner._nav_active())
+            if stand_still or not nav_active:
+                runner.commands[0] = [0.0 if stand_still else command, 0.0, 0.0]
+                obs_raw[0] = runner._extract_obs(0)
             start_x = float(runner.datas[0].qpos[0])
             end_x, total_reward, steps_run = start_x, 0.0, 0
             for _ in range(max_steps):
@@ -725,6 +727,7 @@ def train_ppo(
         decimation=10,
         stage=current_stage,
         terrain_mode=terrain_mode,
+        max_episode_steps=(900 if terrain_mode == "curriculum" else 500),
         stand_still=stand_first,
         friction_range=(friction_min, friction_max),
         randomize_pillars=randomize_pillars,
@@ -1051,9 +1054,15 @@ def train_ppo(
         for iteration in range(start_iteration, total_target_iters + 1):
             iter_start = time.perf_counter()
 
-            # Randomize dynamics & slalom pillars per iteration outside worker stepping (thread-safe)
+            # Refresh pillar layouts only at full episode boundaries.
             runner.randomize_dynamics()
-            runner.randomize_stage_pillars()
+            if (iteration > start_iteration and (iteration - start_iteration) % 20 == 0
+                    and randomize_pillars and runner._has_active_obstacles()):
+                current_obs_raw = runner.reset()
+                current_critic_raw = get_runner_critic_obs(raw_obs=current_obs_raw)
+                update_rms_pair(current_obs_raw, current_critic_raw)
+                current_obs = torch.as_tensor(obs_rms.normalize(current_obs_raw), dtype=torch.float32, device=dev)
+                current_critic_obs = torch.as_tensor(critic_obs_rms.normalize(current_critic_raw), dtype=torch.float32, device=dev)
 
             progress = (
                 0.0
@@ -1081,6 +1090,7 @@ def train_ppo(
             model.eval()
             action_stats = np.zeros(3, dtype=np.float64)
             component_totals = {}
+            terminal_reason_counts = {}
             step_lin_vels: List[float] = []
             for step in range(rollout_steps):
                 with torch.no_grad():
@@ -1105,6 +1115,8 @@ def train_ppo(
                     step_lin_vels.append(float(step_info["tracking_lin_vel"]))
                     for key, val in step_info.get("reward_components", {}).items():
                         component_totals[key] = component_totals.get(key, 0.0) + float(val)
+                    for key, val in step_info.get("terminal_reason_counts", {}).items():
+                        terminal_reason_counts[key] = terminal_reason_counts.get(key, 0) + int(val)
                     raw_step_rewards = torch.as_tensor(rewards_np, dtype=torch.float32, device=dev)
                     raw_rewards_buffer[step] = raw_step_rewards
 
@@ -1371,7 +1383,7 @@ def train_ppo(
                     )
                 det_x, det_reward = evaluate_deterministic_rollout(
                     model=model, obs_rms=obs_rms, model_path=sim_model_path,
-                    stage=rollout_stage, terrain_mode=terrain_mode, max_steps=250,
+                    stage=rollout_stage, terrain_mode=terrain_mode, max_steps=500,
                     device=dev, eval_runner=eval_runner, max_action_delay=int(max_action_delay),
                 )
                 metrics["det_distance_x"], metrics["det_reward"] = det_x, det_reward
@@ -1435,6 +1447,11 @@ def train_ppo(
                         )
                 current_stage = new_stage
                 runner.set_stage(current_stage)
+                current_obs_raw = runner.reset()
+                current_critic_raw = get_runner_critic_obs(raw_obs=current_obs_raw)
+                update_rms_pair(current_obs_raw, current_critic_raw)
+                current_obs = torch.as_tensor(obs_rms.normalize(current_obs_raw), dtype=torch.float32, device=dev)
+                current_critic_obs = torch.as_tensor(critic_obs_rms.normalize(current_critic_raw), dtype=torch.float32, device=dev)
                 if verbose:
                     if terrain_mode == "stairs":
                         print(f"[Curriculum] Advanced to Stair Stage {current_stage}: {STAIR_STAGES[current_stage].description}")
@@ -1460,7 +1477,10 @@ def train_ppo(
                 print(f"[Iteration {iteration:04d}/{total_target_iters}] Stage: {current_stage} ({hold_count}/{hold_iters}) | "
                       f"EpLen: {mean_ep_len:.1f} | DistX: {mean_dist_x:.2f}m | Clr: {mean_swing_clr * 1000.0:.1f}mm | "
                       f"Reward: {metrics['mean_reward']:+.3f} | KL: {metrics['approx_kl']:.4f}"
-                      f"{det_suffix}", flush=True)
+                      f"{det_suffix} | Succ: {cohort_success_rate * 100:.0f}% | Fail(z/t/y/e/c): "
+                      f"{terminal_reason_counts.get('z', 0)}/{terminal_reason_counts.get('tilt', 0)}/"
+                      f"{terminal_reason_counts.get('yaw', 0)}/{terminal_reason_counts.get('edge', 0)}/"
+                      f"{terminal_reason_counts.get('corridor', 0)}", flush=True)
 
             # Periodic checkpoint saving (latest model)
             if not dry_run and save_interval > 0 and (iteration % save_interval == 0):

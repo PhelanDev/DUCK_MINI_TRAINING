@@ -179,6 +179,7 @@ def update_gait_hysteresis_state(
     clearance_thresh: float = 0.005,
     min_swing_time: float = 0.04,
     min_swing_steps: int = 2,
+    pure_pivot: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Update walking standstill, swing-gate, and double-support hysteresis timers in place.
 
@@ -186,14 +187,14 @@ def update_gait_hysteresis_state(
     """
     n_envs = active_walk.shape[0]
     dt_f = float(dt)
+    # Pivots share the swing gate without accumulating forward-walking dwell timers.
+    swing_active = active_walk if pure_pivot is None else (active_walk | pure_pivot)
 
     inactive = ~active_walk
     if np.any(inactive):
         standstill_time[inactive] = 0.0
         progress_streak[inactive] = 0
         double_support_time[inactive] = 0.0
-        swing_clear_time[inactive] = 0.0
-        swing_clear_steps[inactive] = 0
 
     qualifying_move = active_walk & (body_vx >= 0.05) & (accepted_dx > 0.0)
     slow_standstill = active_walk & (body_vx < 0.04)
@@ -211,8 +212,8 @@ def update_gait_hysteresis_state(
 
     c_left = curr_contact[:, 0]
     c_right = curr_contact[:, 1]
-    left_cand = active_walk & (~c_left) & c_right & (sole_clearance[:, 0] >= clearance_thresh)
-    right_cand = active_walk & (~c_right) & c_left & (sole_clearance[:, 1] >= clearance_thresh)
+    left_cand = swing_active & (~c_left) & c_right & (sole_clearance[:, 0] >= clearance_thresh)
+    right_cand = swing_active & (~c_right) & c_left & (sole_clearance[:, 1] >= clearance_thresh)
 
     if np.any(left_cand):
         swing_clear_steps[left_cand, 0] += 1
@@ -386,6 +387,7 @@ class ParallelSimRunner:
 
         self.max_episode_steps = int(max_episode_steps)
         self.episode_steps = np.zeros(self.num_envs, dtype=np.int32)
+        self.ep_promo_eligible = np.ones(self.num_envs, dtype=bool)
         self.completed_ep_lens: deque = deque(maxlen=100)
         self.completed_distances_x: deque = deque(maxlen=100)
         self.completed_distances_y: deque = deque(maxlen=100)
@@ -706,7 +708,11 @@ class ParallelSimRunner:
         head_yaw = float(d.sensordata[12]) if len(d.sensordata) > 13 else 0.0
         head_pitch = float(d.sensordata[13]) if len(d.sensordata) > 13 else 0.0
         now_s = float(self.episode_steps[env_idx] * self.control_dt)
-        self.head_scanners[env_idx].update(head_yaw, head_pitch, rng_m, now_s)
+        self.head_scanners[env_idx].update(
+            head_yaw, head_pitch, rng_m, now_s,
+            pos_xy=np.asarray(d.qpos[:2], dtype=np.float32),
+            yaw=float(quat_to_yaw(d.qpos[3:7])),
+        )
         return rng_m
 
     def update_nav_commands(
@@ -732,6 +738,7 @@ class ParallelSimRunner:
             d = self.datas[env_idx]
             pos_xy = np.asarray(d.qpos[:2], dtype=np.float32)
             quat_wxyz = np.asarray(d.qpos[3:7], dtype=np.float32)
+            yaw = float(quat_to_yaw(d.qpos[3:7]))
             now_s = float(self.episode_steps[env_idx] * self.control_dt)
 
             if lidar_obs is not None:
@@ -741,7 +748,7 @@ class ParallelSimRunner:
                         raw_ray = lidar_arr[-5:]
                     else:
                         self.get_head_tof_range(env_idx)
-                        raw_ray = self.head_scanners[env_idx].get_virtual_rays(now_s)
+                        raw_ray = self.head_scanners[env_idx].get_virtual_rays(now_s, pos_xy=pos_xy, yaw=yaw)
                 elif lidar_arr.ndim == 2:
                     k = idx_k if lidar_arr.shape[0] == len(indices) else env_idx
                     if lidar_arr.shape[1] >= 42:
@@ -750,12 +757,12 @@ class ParallelSimRunner:
                         raw_ray = lidar_arr[k, :5]
                     else:
                         self.get_head_tof_range(env_idx)
-                        raw_ray = self.head_scanners[env_idx].get_virtual_rays(now_s)
+                        raw_ray = self.head_scanners[env_idx].get_virtual_rays(now_s, pos_xy=pos_xy, yaw=yaw)
                 else:
                     raw_ray = None
             elif self.head_tof_sensor_adr >= 0:
                 self.get_head_tof_range(env_idx)
-                raw_ray = self.head_scanners[env_idx].get_virtual_rays(now_s)
+                raw_ray = self.head_scanners[env_idx].get_virtual_rays(now_s, pos_xy=pos_xy, yaw=yaw)
             else:
                 raw_ray = self._get_lidar_ranges(env_idx)
 
@@ -835,6 +842,7 @@ class ParallelSimRunner:
 
     def reset_env(self, env_idx: int) -> np.ndarray:
         """Reset a single environment with random velocity commands."""
+        self.ep_promo_eligible[env_idx] = True
         d = self.datas[env_idx]
         mujoco.mj_resetData(self.model, d)
 
@@ -875,12 +883,15 @@ class ParallelSimRunner:
                 elif u < self.zero_cmd_prob + self.turn_in_place_prob:
                     bucket_mode = "turn"
 
+            if bucket_mode in ("zero", "turn") and not self._nav_active():
+                self.ep_promo_eligible[env_idx] = False
+
             if bucket_mode == "zero":
                 self.commands[env_idx, :] = 0.0
             elif bucket_mode == "turn":
                 wz_lim = (
                     0.50
-                    if self.terrain_mode == "flat"
+                    if self.terrain_mode in ("flat", "curriculum")
                     else min(0.10, 0.04 + 0.02 * getattr(self, "curriculum_stage", 0))
                 )
                 sign = -1.0 if float(self.rng.random()) < 0.5 else 1.0
@@ -890,13 +901,8 @@ class ParallelSimRunner:
                 self.commands[env_idx, 2] = sign * mag
             elif self.terrain_mode == "curriculum":
                 self.commands[env_idx, 0] = self.rng.uniform(0.18, 0.25)
-                self.commands[env_idx, 1] = self.rng.uniform(-0.03, 0.03)
-                if self._nav_active():
-                    self.commands[env_idx, 2] = 0.0
-                elif float(self.rng.random()) < 0.20:
-                    self.commands[env_idx, 2] = self.rng.uniform(-0.30, 0.30)
-                else:
-                    self.commands[env_idx, 2] = self.rng.uniform(-0.04, 0.04)
+                self.commands[env_idx, 1] = self.rng.uniform(-0.03, 0.03) if self._nav_active() else 0.0
+                self.commands[env_idx, 2] = 0.0
             elif self.terrain_mode in ("hurdles", "stairs"):
                 self.commands[env_idx, 0] = self.rng.uniform(0.18, 0.25)
                 self.commands[env_idx, 1] = self.rng.uniform(-0.03, 0.03)
@@ -955,7 +961,7 @@ class ParallelSimRunner:
         self.head_scanners[env_idx].reset()
         if self.head_tof_sensor_adr >= 0:
             self.get_head_tof_range(env_idx)
-        if self.use_nav_planner:
+        if self._nav_active():
             self.update_nav_commands(env_indices=[env_idx])
         obs = self._extract_obs(env_idx)
         if not self._has_active_obstacles():
@@ -986,7 +992,7 @@ class ParallelSimRunner:
         for i in indices:
             self.reset_env(i)
 
-        if self.use_nav_planner:
+        if self._nav_active():
             self.update_nav_commands(env_indices=indices)
 
         return self.get_observations()
@@ -1543,6 +1549,11 @@ class ParallelSimRunner:
             swing_clear_time=self.swing_clear_time,
             swing_clear_steps=self.swing_clear_steps,
             dt=self.control_dt,
+            pure_pivot=(
+                (self.cmd_modes == int(LocomotionMode.WALK))
+                & (self.commands[:, 0] <= 0.05)
+                & (np.abs(self.commands[:, 2]) > 0.05)
+            ),
         )
 
         if nav_scan_active:
@@ -1744,16 +1755,26 @@ class ParallelSimRunner:
 
             if np.any(dones):
                 for i in np.where(dones)[0]:
-                    self.completed_ep_lens.append(int(self.episode_steps[i]))
-                    self.completed_distances_x.append(float(root_x[i]))
-                    self.completed_distances_y.append(float(root_y[i]))
-                    ep_clr = self._episode_swing_clearance(i, bool(active_walk[i]), curr_contact[i])
-                    self.completed_swing_clearances.append(ep_clr)
+                    if self.ep_promo_eligible[i]:
+                        self.completed_ep_lens.append(int(self.episode_steps[i]))
+                        self.completed_distances_x.append(float(root_x[i]))
+                        self.completed_distances_y.append(float(root_y[i]))
+                        ep_clr = self._episode_swing_clearance(i, bool(active_walk[i]), curr_contact[i])
+                        self.completed_swing_clearances.append(ep_clr)
                     next_obs[i] = self.reset_env(i)
                 if self.num_envs > 1 and np.all(dones):
                     self._randomize_model_dynamics()
             fast_info = {
                 "time_outs": time_outs,
+                "terminal_reason_counts": {
+                    "z": int(np.sum(z_fallen & dones)),
+                    "tilt": int(np.sum(tilt_fallen & dones)),
+                    "yaw": int(np.sum(yaw_fallen & dones)),
+                    "edge": int(np.sum(edge_fallen & dones)),
+                    "corridor": int(np.sum(corridor_fallen & dones)),
+                    "diverged": int(np.sum(diverged & dones)),
+                    "timeout": int(np.sum(time_outs)),
+                },
                 "tracking_lin_vel": float(np.mean(reward_dict["tracking_lin_vel"])) if "tracking_lin_vel" in reward_dict else 0.0,
                 "terminal_obs": terminal_obs,
                 "terminal_critic_obs": terminal_critic_obs,
@@ -1800,11 +1821,12 @@ class ParallelSimRunner:
 
         if np.any(dones):
             for i in np.where(dones)[0]:
-                self.completed_ep_lens.append(int(self.episode_steps[i]))
-                self.completed_distances_x.append(float(root_x[i]))
-                self.completed_distances_y.append(float(root_y[i]))
-                ep_clr = self._episode_swing_clearance(i, bool(active_walk[i]), curr_contact[i])
-                self.completed_swing_clearances.append(ep_clr)
+                if self.ep_promo_eligible[i]:
+                    self.completed_ep_lens.append(int(self.episode_steps[i]))
+                    self.completed_distances_x.append(float(root_x[i]))
+                    self.completed_distances_y.append(float(root_y[i]))
+                    ep_clr = self._episode_swing_clearance(i, bool(active_walk[i]), curr_contact[i])
+                    self.completed_swing_clearances.append(ep_clr)
                 infos[i]["episode_length"] = int(self.episode_steps[i])
                 infos[i]["distance_x"] = float(root_x[i])
                 infos[i]["episode_distance_y"] = float(root_y[i])

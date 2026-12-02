@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 import inspect
+from unittest.mock import Mock
 import numpy as np
 import pytest
 import mujoco
@@ -336,4 +337,232 @@ def test_stair_treads_support_rigid_sole_with_wide_margin():
     assert top_z("stair_step_1") == pytest.approx(0.010, abs=1e-4)
     assert top_z("stair_step_2") == pytest.approx(0.020, abs=1e-4)
     assert top_z("stair_step_3") == pytest.approx(0.030, abs=1e-4)
+
+
+@pytest.mark.parametrize("stage", [0, 1])
+def test_curriculum_forward_bucket_is_straight_and_uniform(stage):
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(num_envs=8, terrain_mode="curriculum", stage=stage, num_threads=1)
+    try:
+        assert not runner._nav_active()
+        runner.rng = Mock(wraps=runner.rng)
+        runner.reset()
+        runner.rng.uniform.assert_any_call(0.18, 0.25)
+        assert np.all((runner.commands[:, 0] >= 0.18) & (runner.commands[:, 0] <= 0.25))
+        assert np.ptp(runner.commands[:, 0]) > 0.02
+        np.testing.assert_array_equal(runner.commands[:, 1:], 0.0)
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("stage", [0, 1])
+def test_curriculum_zero_bucket_stays_zero(stage):
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(
+        num_envs=2, terrain_mode="curriculum", stage=stage, zero_cmd_prob=1.0, num_threads=1,
+    )
+    try:
+        np.testing.assert_array_equal(runner.commands, 0.0)
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("mode,stage", [
+    ("flat", 0), ("curriculum", 0), ("curriculum", 1),
+    ("hurdles", 0), ("hurdles", 3), ("stairs", 0), ("stairs", 3),
+])
+def test_turn_bucket_preserves_terrain_specific_limits(mode, stage):
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(
+        num_envs=8, terrain_mode=mode, stage=stage, turn_in_place_prob=1.0, num_threads=1,
+    )
+    try:
+        limit = 0.50 if mode in ("flat", "curriculum") else min(0.10, 0.04 + 0.02 * stage)
+        np.testing.assert_array_equal(runner.commands[:, :2], 0.0)
+        magnitudes = np.abs(runner.commands[:, 2])
+        assert np.all((magnitudes >= 0.4 * limit) & (magnitudes <= limit))
+        assert np.any(runner.commands[:, 2] > 0.0) and np.any(runner.commands[:, 2] < 0.0)
+        runner.rng = Mock(wraps=runner.rng)
+        runner.reset_env(0)
+        runner.rng.uniform.assert_any_call(0.4 * limit, limit)
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("mode,stage,explicit_nav,active", [
+    ("curriculum", 0, False, False), ("curriculum", 1, False, False),
+    ("curriculum", 2, False, True), ("curriculum", 3, False, True),
+    ("flat", 0, True, True),
+])
+def test_navigation_initializes_commands_on_full_and_partial_resets(monkeypatch, mode, stage, explicit_nav, active):
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    calls = []
+
+    def update_commands(self, env_indices=None, lidar_obs=None):
+        indices = list(range(self.num_envs) if env_indices is None else env_indices)
+        calls.append(indices)
+        self.commands[indices] = [0.0, 0.0, 0.35]
+
+    monkeypatch.setattr(ParallelSimRunner, "update_nav_commands", update_commands)
+    runner = ParallelSimRunner(
+        num_envs=2, terrain_mode=mode, stage=stage, use_nav_planner=explicit_nav, num_threads=1,
+    )
+    try:
+        assert runner._nav_active() is active
+        assert calls == ([[0], [1], [0, 1]] if active else [])
+        calls.clear()
+        runner.reset_env(1)
+        assert calls == ([[1]] if active else [])
+        calls.clear()
+        runner.reset([1])
+        assert calls == ([[1], [1]] if active else [])
+        if active:
+            np.testing.assert_allclose(runner.commands[1], [0.0, 0.0, 0.35])
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("lidar_shape", [None, (37,), (2, 37), (5,), (2, 5)])
+def test_navigation_scanner_receives_current_world_pose(monkeypatch, lidar_shape):
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(num_envs=2, terrain_mode="flat", use_nav_planner=True, num_threads=1)
+    try:
+        d = runner.datas[1]
+        yaw = 0.73
+        d.qpos[:2] = [1.125, -0.375]
+        d.qpos[3:7] = [np.cos(yaw / 2.0), 0.0, 0.0, np.sin(yaw / 2.0)]
+        runner.episode_steps[1] = 7
+        scanner = runner.head_scanners[1]
+        update = Mock()
+        rays = Mock(return_value=np.full(5, 1.25, dtype=np.float32))
+        monkeypatch.setattr(scanner, "update", update)
+        monkeypatch.setattr(scanner, "get_virtual_rays", rays)
+        planner = Mock(return_value=np.array([0.1, 0.0, 0.2], dtype=np.float32))
+        monkeypatch.setattr(runner.nav_planner, "compute_command_from_quat", planner)
+
+        runner.get_head_tof_range(1)
+        pose_kwargs = update.call_args.kwargs
+        assert set(pose_kwargs) == {"pos_xy", "yaw"}
+        np.testing.assert_array_equal(pose_kwargs["pos_xy"], d.qpos[:2].astype(np.float32))
+        assert pose_kwargs["pos_xy"].dtype == np.float32
+        assert type(pose_kwargs["yaw"]) is float
+        assert pose_kwargs["yaw"] == pytest.approx(yaw)
+
+        update.reset_mock()
+        lidar = None if lidar_shape is None else np.ones(lidar_shape, dtype=np.float32)
+        runner.update_nav_commands(env_indices=[1], lidar_obs=lidar)
+        needs_scanner = lidar_shape in (None, (37,), (2, 37))
+        assert update.call_count == int(needs_scanner)
+        assert rays.call_count == int(needs_scanner)
+        if needs_scanner:
+            assert rays.call_args.args == (pytest.approx(7 * runner.control_dt),)
+            for kwargs in (update.call_args.kwargs, rays.call_args.kwargs):
+                np.testing.assert_array_equal(kwargs["pos_xy"], d.qpos[:2].astype(np.float32))
+                assert kwargs["pos_xy"].dtype == np.float32
+                assert type(kwargs["yaw"]) is float
+                assert kwargs["yaw"] == pytest.approx(yaw)
+        np.testing.assert_array_equal(planner.call_args.kwargs["pos_xy"], d.qpos[:2].astype(np.float32))
+        np.testing.assert_allclose(runner.commands[1], [0.1, 0.0, 0.2])
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("dt,ticks", [(0.01, 4), (0.02, 2), (0.05, 2)])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_pivot_swing_hysteresis_preserves_forward_and_inactive_timers(dt, ticks, dtype):
+    from sim.env.run_parallel_sim import update_gait_hysteresis_state
+
+    state = dict(
+        standstill_time=np.full(4, 0.2), progress_streak=np.ones(4, dtype=np.int32),
+        double_support_time=np.full(4, 0.22), swing_clear_time=np.zeros((4, 2)),
+        swing_clear_steps=np.zeros((4, 2), dtype=np.int32),
+    )
+    for tick in range(ticks):
+        valid = update_gait_hysteresis_state(
+            active_walk=np.array([True, False, False, False]), body_vx=np.zeros(4), accepted_dx=np.zeros(4),
+            curr_contact=np.array([[False, True], [False, True], [False, True], [True, False]]),
+            sole_clearance=np.full((4, 2), 0.005, dtype=dtype), **state, dt=dt,
+            pure_pivot=np.array([False, True, False, True]),
+        )
+        if tick < ticks - 1:
+            assert not valid.any()
+            assert state["double_support_time"][0] == pytest.approx(0.22)
+    np.testing.assert_array_equal(valid, [[True, False], [True, False], [False, False], [False, True]])
+    assert valid.dtype == np.bool_
+    np.testing.assert_allclose(state["standstill_time"], [0.2 + ticks * dt, 0.0, 0.0, 0.0])
+    np.testing.assert_array_equal(state["progress_streak"], 0)
+    np.testing.assert_array_equal(state["double_support_time"], 0.0)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_pivot_swing_rejects_subthreshold_clearance_and_contact_chatter(dtype):
+    from sim.env.run_parallel_sim import update_gait_hysteresis_state
+
+    state = dict(
+        standstill_time=np.zeros(1), progress_streak=np.zeros(1, dtype=np.int32),
+        double_support_time=np.zeros(1), swing_clear_time=np.zeros((1, 2)),
+        swing_clear_steps=np.zeros((1, 2), dtype=np.int32),
+    )
+
+    def tick(contact=(False, True), clearance=0.005):
+        return update_gait_hysteresis_state(
+            active_walk=np.array([False]), body_vx=np.zeros(1), accepted_dx=np.zeros(1),
+            curr_contact=np.array([contact]), sole_clearance=np.array([[clearance, clearance]], dtype=dtype),
+            **state, dt=0.02, pure_pivot=np.array([True]),
+        )
+
+    below = np.nextafter(dtype(0.005), dtype(0.0))
+    assert not tick(clearance=below).any()
+    assert not tick(clearance=below).any()
+    assert not tick().any()
+    assert not tick(contact=(True, False)).any()
+    assert not tick(contact=(False, False)).any()
+    assert not tick(contact=(True, True)).any()
+    assert not tick().any()
+    np.testing.assert_array_equal(tick(), [[True, False]])
+
+
+@pytest.mark.parametrize("fast", [False, True])
+def test_runner_pure_commanded_pivots_reach_reward_swing_gate(monkeypatch, fast):
+    import sim.env.run_parallel_sim as module
+    from sim.env.env_config import LocomotionMode
+
+    runner = module.ParallelSimRunner(num_envs=8, terrain_mode="flat", num_threads=1)
+    try:
+        monkeypatch.setattr(runner, "_step_subrange", lambda indices, targets: None)
+        runner.commands[:] = [0.0, 0.0, 0.2]
+        runner.commands[1, 2] = -0.2
+        runner.commands[2, 0] = 0.05
+        runner.commands[3, 2] = 0.05
+        runner.commands[4, 2] = np.nextafter(np.float32(0.05), np.float32(1.0))
+        runner.commands[7, 0] = np.nextafter(np.float32(0.05), np.float32(1.0))
+        runner.cmd_modes[5:7] = [int(LocomotionMode.SIT), int(LocomotionMode.LIE)]
+        original_extract = runner._extract_obs
+
+        def extract(i):
+            obs = original_extract(i)
+            obs[33:35] = [0.0, 1.0]
+            return obs
+
+        monkeypatch.setattr(runner, "_extract_obs", extract)
+        monkeypatch.setattr(runner, "_compute_sole_clearance", lambda: np.full((8, 2), 0.005, dtype=np.float32))
+        rewards = Mock(wraps=module.compute_rewards)
+        monkeypatch.setattr(module, "compute_rewards", rewards)
+        actions = np.zeros((8, runner.action_dim), dtype=np.float32)
+        for _ in range(2):
+            _, _, dones, infos = runner.step(actions, fast=fast)
+            assert not dones.any()
+        expected = np.zeros((8, 2), dtype=bool)
+        expected[[0, 1, 2, 4, 7], 0] = True
+        np.testing.assert_array_equal(rewards.call_args.kwargs["swing_valid"], expected)
+        np.testing.assert_allclose(runner.standstill_time, [0.0] * 7 + [2 * runner.control_dt])
+        if not fast:
+            np.testing.assert_array_equal([info["swing_valid"] for info in infos], expected)
+    finally:
+        runner.close()
 

@@ -208,6 +208,63 @@ def test_isaac_rewards_and_symmetry_compatibility():
     assert rew[0].item() == pytest.approx(ref_walk["total_reward"], abs=1e-4)
 
 
+@pytest.mark.parametrize("weights", [None, {}])
+def test_stop_pivot_and_forward_rewards_match_scalar_batch_and_torch(weights):
+    from sim.env.env_config import compute_reference_gait_targets
+    from sim.isaac.contract import compute_locomotion_rewards_torch
+
+    threshold = np.float32(0.05)
+    cmds = np.array([
+        [0.0, 0.0, 0.0], [0.0, 0.0, 0.30], [0.0, 0.0, 0.30],
+        [0.0, 0.0, 0.30], [0.0, 0.0, 0.30], [0.0, 0.0, 0.30],
+        [threshold, 0.01, 0.30], [np.nextafter(threshold, np.float32(np.inf)), 0.0, 0.0],
+        [0.20, 0.0, 0.0],
+    ], dtype=np.float32)
+    n = len(cmds)
+    lin = np.zeros((n, 3), dtype=np.float32)
+    lin[:, 0] = [0.03, 0.0, 0.10, 0.0, 0.0, 0.0, 0.03, 0.03, 0.15]
+    ang = np.zeros_like(lin)
+    ang[:, 2] = [0.0, 0.30, 0.30, -0.30, threshold, np.nextafter(threshold, np.float32(np.inf)), 0.30, 0.0, 0.0]
+    zeros8 = np.zeros((n, 8), dtype=np.float32)
+    zeros = np.zeros(n, dtype=np.float32)
+    contacts = np.tile([0.0, 1.0], (n, 1)).astype(np.float32)
+    phase_s, phase_c = np.full(n, 0.8, dtype=np.float32), np.full(n, 0.6, dtype=np.float32)
+    joints = compute_reference_gait_targets(phase_s, phase_c)
+    args = dict(
+        base_lin_vel=lin, cmd_lin_vel=cmds[:, :2], base_ang_vel=ang, cmd_ang_vel=cmds[:, 2],
+        proj_gravity=np.tile([0.0, 0.0, -1.0], (n, 1)).astype(np.float32),
+        joint_torques=zeros8, joint_vel=zeros8, joint_pos=joints,
+        foot_contact=contacts, foot_vel_xy=np.zeros((n, 2, 2), dtype=np.float32),
+        feet_air_time=np.zeros((n, 2), dtype=np.float32), feet_touchdown=np.zeros((n, 2), dtype=np.float32),
+        delta_root_x=zeros, clock_sin=phase_s, clock_cos=phase_c,
+    )
+    _, batch_terms = compute_rewards(**args, weights=weights, return_components=True)
+    tensor = torch.from_numpy
+    _, terms = compute_locomotion_rewards_torch(
+        tensor(lin), tensor(ang), tensor(args["proj_gravity"]), tensor(cmds), tensor(joints),
+        tensor(zeros8), tensor(zeros8), tensor(zeros8), tensor(zeros8), tensor(zeros8),
+        tensor(contacts), tensor(args["foot_vel_xy"]), tensor(args["feet_air_time"]), tensor(args["feet_touchdown"]),
+        tensor(zeros), tensor(phase_s), tensor(phase_c), torch.zeros(n, dtype=torch.bool), weights=weights,
+    )
+    keys = ("tracking_lin_vel", "tracking_ang_vel", "foot_contact", "gait_sync", "gait_imitation")
+    for key in keys:
+        np.testing.assert_allclose(terms[key].numpy(), batch_terms[key], atol=1e-6, err_msg=key)
+        assert terms[key].dtype == torch.float32
+    for i in range(n):
+        _, scalar_terms = compute_rewards(**{k: v[i] for k, v in args.items()}, weights=weights, return_components=True)
+        for key in keys:
+            assert scalar_terms[key] == pytest.approx(batch_terms[key][i], abs=1e-6), (i, key)
+    assert terms["tracking_lin_vel"][0] < 0.0
+    assert terms["foot_contact"][1] > 0.0
+    assert terms["gait_sync"][1] > 0.0
+    assert terms["gait_imitation"][2] == 0.0
+    assert terms["gait_imitation"][-1] == pytest.approx(0.40)
+
+
+def test_isaac_contract_stays_within_two_hundred_lines():
+    assert len((REPO_ROOT / "src/sim/isaac/contract.py").read_text().splitlines()) <= 200
+
+
 def test_robot_asset_spec_prevents_common_isaac_import_bugs():
     from sim.isaac.robot_cfg import build_robot_asset_spec
 

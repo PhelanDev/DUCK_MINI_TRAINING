@@ -59,7 +59,7 @@ class LidarWaypointPlanner:
         target_steer = goal_bearing
         fwd_clearance = self.cfg.max_range
         all_blocked = False
-        best_idx = 2
+        ranges = np.full(5, self.cfg.max_range, dtype=np.float32)
 
         if lidar_ranges is not None:
             flat_lidar = np.asarray(lidar_ranges, dtype=np.float32).ravel()
@@ -79,11 +79,12 @@ class LidarWaypointPlanner:
                     target_steer = float(RAY_ANGLES[best_idx])
 
         # Velocity scaling: hard stop when blocked ahead or boxed in on all rays
-        if all_blocked:
+        if all_blocked or fwd_clearance <= self.cfg.stop_dist:
             vx = 0.0
             vy = 0.0
-            escape_angle = float(RAY_ANGLES[best_idx])
-            turn_sign = 1.0 if abs(escape_angle) < 1e-6 else float(np.sign(escape_angle))
+            right_clearance = float(np.min(ranges[:2]))
+            left_clearance = float(np.min(ranges[3:]))
+            turn_sign = 1.0 if left_clearance >= right_clearance else -1.0
             wz = float(np.clip(turn_sign * self.cfg.max_wz * 0.5, -self.cfg.max_wz, self.cfg.max_wz))
             return np.array([vx, vy, wz], dtype=np.float32)
 
@@ -91,10 +92,7 @@ class LidarWaypointPlanner:
         heading_scale = max(0.0, float(np.cos(target_steer)))
         dist_scale = min(1.0, dist)
 
-        if fwd_clearance <= self.cfg.stop_dist:
-            vx = 0.0
-        else:
-            vx = float(np.clip(self.cfg.max_vx * clearance_scale * heading_scale * dist_scale, 0.0, self.cfg.max_vx))
+        vx = float(np.clip(self.cfg.max_vx * clearance_scale * heading_scale * dist_scale, 0.0, self.cfg.max_vx))
         vy = 0.0  # shortcut: biped forward-walking primary, lateral crab-walk disabled
         wz = float(np.clip(target_steer * 1.5, -self.cfg.max_wz, self.cfg.max_wz))
 

@@ -214,7 +214,7 @@ class MicroDuck8DoFConfig:
             "heading_penalty": -2.0,
             "leg_pose_penalty": -0.10,
             "gait_sync": 1.2,
-            "gait_imitation": 1.0,
+            "gait_imitation": 0.40,
             "forward_progress": 40.0,
             "head_ema_penalty": -0.5,
             "action_over_limit_penalty": -0.2,
@@ -826,9 +826,7 @@ def compute_rewards(
         is_lie = (int(cmd_mode) == int(LocomotionMode.LIE))
         walk_mode_mask = (not is_sit) and (not is_lie)
 
-    # 1. Forward linear velocity reward: direct multiplication reward_vel = 2.0 * base_lin_vel_x
-    # minus lateral velocity error penalty to prevent crab-walking.
-    # Speed diving exploit patch: clip rewarded forward velocity at cmd_x + 0.05.
+    # Track stop/pivot speed; clip forward-walk reward at cmd_x + 0.05.
     vel_x = base_lin[..., 0]
     vel_y = base_lin[..., 1]
     cmd_x = cmd_lin[..., 0]
@@ -836,11 +834,14 @@ def compute_rewards(
     if is_batch:
         vel_x_eff = np.minimum(vel_x, cmd_x + 0.05)
         fwd_reward = np.where(vel_x >= 0.0, 2.0 * vel_x_eff, 4.0 * vel_x)
+        fwd_reward = np.where(cmd_x <= 0.05, -2.0 * np.abs(vel_x - cmd_x), fwd_reward)
         r_track_lin_vel = fwd_reward - 0.5 * np.square(vel_y - cmd_y)
         r_track_lin_vel = np.where(is_sit | is_lie, 0.0, r_track_lin_vel).astype(np.float32)
     else:
         vel_x_eff = min(float(vel_x), float(cmd_x) + 0.05)
         fwd_reward = 2.0 * vel_x_eff if float(vel_x) >= 0.0 else 4.0 * float(vel_x)
+        if cmd_x <= 0.05:
+            fwd_reward = -2.0 * abs(vel_x - cmd_x)
         r_track_lin_vel = fwd_reward - 0.5 * float((vel_y - cmd_y) ** 2)
         if is_sit or is_lie:
             r_track_lin_vel = 0.0
@@ -954,7 +955,7 @@ def compute_rewards(
     # 2. Angular velocity tracking around Z axis
     ang_err_sq = np.square(base_ang[..., 2] - cmd_yaw_rate)
     r_track_ang_vel = np.exp(-ang_err_sq / 0.25)
-    if d_min is not None:
+    if d_min is not None and not head_scan_active:
         r_track_ang_vel = r_track_ang_vel * ang_vel_mask(d_min)
 
     # 3. Upright posture reward (gravity projection along body Z should be -1.0)
@@ -1005,7 +1006,9 @@ def compute_rewards(
     num_contacts = np.sum(f_contact[..., :2] > 0.0, axis=-1)
     cmd_speed = np.linalg.norm(cmd_lin[..., :2], axis=-1) + np.abs(cmd_yaw_rate)
     is_moving_cmd = cmd_speed > 0.05
-    forward_gait_gate = (vel_x > 0.02).astype(np.float32)
+    turn_cmd = walk_mode_mask & (cmd_x <= 0.05) & (np.abs(cmd_yaw_rate) > np.float32(0.05))
+    turn_progress = turn_cmd & (np.abs(base_ang[..., 2]) > 0.05) & (base_ang[..., 2] * cmd_yaw_rate > 0.0)
+    forward_gait_gate = ((vel_x > 0.02) | turn_progress).astype(np.float32)
     if has_swing_valid:
         left_c_bool = f_contact[..., 0] > 0.0
         right_c_bool = f_contact[..., 1] > 0.0
@@ -1013,7 +1016,7 @@ def compute_rewards(
             (left_c_bool & (~right_c_bool) & sv_arr[..., 1])
             | (right_c_bool & (~left_c_bool) & sv_arr[..., 0])
         )
-        single_contact_walk = np.where(active_walk, valid_single_support, (num_contacts == 1))
+        single_contact_walk = np.where(active_walk | turn_cmd, valid_single_support, (num_contacts == 1))
     else:
         valid_single_support = None
         single_contact_walk = (num_contacts == 1)
@@ -1025,12 +1028,12 @@ def compute_rewards(
     ).astype(np.float32)
     if is_batch:
         r_foot_contact = np.where(
-            is_moving_cmd & (vel_x < -1e-4),
+            is_moving_cmd & (vel_x < -1e-4) & ~turn_progress,
             0.0,
             r_foot_contact,
         ).astype(np.float32)
     else:
-        r_foot_contact = 0.0 if (is_moving_cmd and float(vel_x) < -1e-4) else float(r_foot_contact)
+        r_foot_contact = 0.0 if (is_moving_cmd and float(vel_x) < -1e-4 and not turn_progress) else float(r_foot_contact)
 
     # 8. Obstacle avoidance reward / penalty
     if d_min is not None and d_min_dot is not None:
@@ -1076,10 +1079,10 @@ def compute_rewards(
         )
         raw_lift = np.sum(lift_prog * is_swing_lift, axis=-1)
         if is_batch:
-            lift_gate = (active_walk & (vel_x > 0.02)).astype(np.float32)
+            lift_gate = ((active_walk & (vel_x > 0.02)) | turn_progress).astype(np.float32)
             r_foot_lift = (raw_lift * lift_gate * r_upright).astype(np.float32)
         else:
-            lift_gate = 1.0 if (active_walk and float(vel_x) > 0.02) else 0.0
+            lift_gate = 1.0 if ((active_walk and float(vel_x) > 0.02) or turn_progress) else 0.0
             r_foot_lift = float(raw_lift * lift_gate * float(r_upright))
     else:
         r_clearance = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
@@ -1311,36 +1314,36 @@ def compute_rewards(
         sync_score = (1.0 - np.abs(left_c - desired_L)) + (1.0 - np.abs(right_c - desired_R))
         w_gait_sync = weights.get("gait_sync", 1.2)
         if is_batch:
-            fwd_gate = ((vel_x > 0.02) & is_moving_cmd).astype(np.float32)
+            fwd_gate = ((vel_x > 0.02) & active_walk).astype(np.float32)
             mode_gate = walk_mode_mask.astype(np.float32)
             dwell_gate = (1.0 - r_double_support).astype(np.float32)
             contact_gate = ((left_c + right_c) > 0.0).astype(np.float32)
             swing_gate = (
-                np.where(active_walk, valid_single_support.astype(np.float32), 1.0).astype(np.float32)
+                np.where(active_walk | turn_cmd, valid_single_support.astype(np.float32), 1.0).astype(np.float32)
                 if has_swing_valid
                 else 1.0
             )
             r_gait_sync = (
-                w_gait_sync * sync_score * fwd_gate * mode_gate * dwell_gate * contact_gate * swing_gate
+                w_gait_sync * sync_score * forward_gait_gate * is_moving_cmd * mode_gate * dwell_gate * contact_gate * swing_gate
             ).astype(np.float32)
         else:
-            fwd_gate = 1.0 if (float(vel_x) > 0.02 and bool(is_moving_cmd)) else 0.0
+            fwd_gate = 1.0 if (float(vel_x) > 0.02 and active_walk) else 0.0
             mode_gate = 1.0 if walk_mode_mask else 0.0
             dwell_gate = 1.0 - float(r_double_support)
             contact_gate = 1.0 if (float(left_c) + float(right_c)) > 0.0 else 0.0
             swing_gate = (
                 (1.0 if bool(valid_single_support) else 0.0)
-                if (has_swing_valid and active_walk)
+                if (has_swing_valid and (active_walk or turn_cmd))
                 else 1.0
             )
             r_gait_sync = float(
-                w_gait_sync * sync_score * fwd_gate * mode_gate * dwell_gate * contact_gate * swing_gate
+                w_gait_sync * sync_score * forward_gait_gate * is_moving_cmd * mode_gate * dwell_gate * contact_gate * swing_gate
             )
         if clock_cos is not None and joint_pos is not None:
             q_ref = compute_reference_gait_targets(c_sin, clock_cos)
             leg_err_sq = np.sum(np.square(np.asarray(joint_pos, dtype=np.float32)[..., 2:8] - q_ref[..., 2:8]), axis=-1)
             imitation_score = np.exp(-leg_err_sq / 0.15)
-            w_gait_imitation = float(weights.get("gait_imitation", 0.6))
+            w_gait_imitation = float(weights.get("gait_imitation", 0.40))
             if is_batch:
                 r_gait_imitation = (
                     w_gait_imitation * imitation_score * fwd_gate * mode_gate * contact_gate

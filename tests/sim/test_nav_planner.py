@@ -252,6 +252,64 @@ def test_nav_planner_halts_forward_velocity_on_blocked_rays():
     assert cmd_front_blocked[0] == 0.0
 
 
+@pytest.mark.parametrize(
+    "ranges,turn_sign",
+    [
+        ([2.0, 2.0, 2.0, 0.17, 2.0], -1),
+        ([2.0, 0.17, 2.0, 2.0, 2.0], 1),
+        ([0.8, 0.7, 0.17, 1.5, 1.8], 1),
+        ([1.8, 1.5, 0.17, 0.7, 0.8], -1),
+        ([2.0, 2.0, 0.17, 2.0, 2.0], 1),
+        ([2.0, 0.1, 2.0, 0.17, 2.0], 1),
+        ([2.0, 0.17, 2.0, 0.1, 2.0], -1),
+        ([0.0, 0.0, 0.0, 0.0, 0.0], 1),
+        ([0.4, 0.4, 0.4, 0.4, 0.4], 1),
+    ],
+)
+@pytest.mark.parametrize("goal_xy", [(2.0, 0.0), (2.0, 1.0), (2.0, -1.0)])
+def test_nav_planner_stop_clearance_escapes_without_deadlock(ranges, turn_sign, goal_xy):
+    planner = LidarWaypointPlanner()
+    cmd = planner.compute_command(
+        np.zeros(2, dtype=np.float32),
+        yaw=0.0,
+        goal_xy=np.array(goal_xy, dtype=np.float32),
+        lidar_ranges=np.array(ranges, dtype=np.float32),
+    )
+    np.testing.assert_array_equal(cmd[:2], np.zeros(2, dtype=np.float32))
+    assert cmd.dtype == np.float32
+    assert np.all(np.isfinite(cmd))
+    assert 0.0 < turn_sign * float(cmd[2]) <= float(np.float32(planner.cfg.max_wz))
+
+
+@pytest.mark.parametrize(
+    "distance,should_stop",
+    [
+        (np.nextafter(np.float32(0.18), np.float32(-np.inf)), True),
+        (np.float32(0.18), True),
+        (np.nextafter(np.float32(0.18), np.float32(np.inf)), False),
+    ],
+)
+def test_nav_planner_stop_clearance_boundary_has_escape_turn(distance, should_stop):
+    # The planner normalizes LiDAR to float32 before comparing with its stop distance.
+    planner = LidarWaypointPlanner(NavPlannerConfig(stop_dist=float(np.float32(0.18))))
+    ranges = np.full(5, 2.0, dtype=np.float32)
+    ranges[3] = distance
+    cmd = planner.compute_command(np.zeros(2), 0.0, np.array([2.0, 0.0]), ranges)
+    if should_stop:
+        np.testing.assert_array_equal(cmd[:2], [0.0, 0.0])
+        assert cmd[2] < 0.0
+    else:
+        assert cmd[0] > 0.0
+
+
+@pytest.mark.parametrize("lidar_ranges", [None, np.array([0.1, 0.1], dtype=np.float32)])
+def test_nav_planner_stop_clearance_without_full_lidar_uses_positive_escape(lidar_ranges):
+    planner = LidarWaypointPlanner(NavPlannerConfig(max_range=0.1))
+    cmd = planner.compute_command(np.zeros(2), 0.0, np.array([2.0, 0.0]), lidar_ranges)
+    np.testing.assert_array_equal(cmd[:2], [0.0, 0.0])
+    assert cmd[2] > 0.0
+
+
 def test_curriculum_stage2_auto_engages_head_scan_and_detects_tall_pillars():
     """Stage 2 (16-pillar map) in curriculum mode must sweep brow ToF and detect 0.56m tall pillars."""
     from sim.env.run_parallel_sim import ParallelSimRunner

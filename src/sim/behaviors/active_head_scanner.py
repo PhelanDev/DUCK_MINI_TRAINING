@@ -17,7 +17,7 @@ class ActiveHeadScanner:
 
     def __init__(
         self,
-        ttl_s: float = 2.0,
+        ttl_s: float = 1.0,
         max_range_m: float = 2.0,
         floor_pitch_cutoff_rad: float = 0.35,
     ) -> None:
@@ -26,17 +26,27 @@ class ActiveHeadScanner:
         self.floor_pitch_cutoff_rad = float(floor_pitch_cutoff_rad)
         self._ranges = np.full(5, self.max_range_m, dtype=np.float32)
         self._timestamps: list[Optional[float]] = [None] * 5
+        self._world_hits: list[Optional[np.ndarray]] = [None] * 5
 
     def reset(self) -> None:
         self._ranges.fill(self.max_range_m)
         self._timestamps = [None] * 5
+        self._world_hits = [None] * 5
 
-    def update(self, head_yaw_rad: float, head_pitch_rad: float, tof_range_m: float, now_s: float) -> None:
-        yaw = float(head_yaw_rad)
+    def update(
+        self,
+        head_yaw_rad: float,
+        head_pitch_rad: float,
+        tof_range_m: float,
+        now_s: float,
+        pos_xy: Optional[np.ndarray] = None,
+        yaw: Optional[float] = None,
+    ) -> None:
+        head_yaw = float(head_yaw_rad)
         pitch = float(head_pitch_rad)
-        if not (math.isfinite(yaw) and math.isfinite(pitch)) or pitch > self.floor_pitch_cutoff_rad:
+        if not (math.isfinite(head_yaw) and math.isfinite(pitch)) or pitch > self.floor_pitch_cutoff_rad:
             return
-        diffs = np.abs(RAY_ANGLES_RAD - yaw)
+        diffs = np.abs(RAY_ANGLES_RAD - head_yaw)
         idx = int(np.argmin(diffs))
         if float(diffs[idx]) > _MAX_BIN_DELTA_RAD:
             return
@@ -48,10 +58,38 @@ class ActiveHeadScanner:
             projected = min(self.max_range_m, max(0.0, rng * math.cos(pitch)))
         self._ranges[idx] = projected
         self._timestamps[idx] = float(now_s)
+        self._world_hits[idx] = None
+        if pos_xy is not None and yaw is not None and projected < self.max_range_m:
+            world_angle = float(yaw) + head_yaw
+            self._world_hits[idx] = np.asarray(pos_xy, dtype=np.float64)[:2] + projected * np.array(
+                [math.cos(world_angle), math.sin(world_angle)]
+            )
 
-    def get_virtual_rays(self, now_s: float) -> np.ndarray:
+    def get_virtual_rays(
+        self,
+        now_s: float,
+        pos_xy: Optional[np.ndarray] = None,
+        yaw: Optional[float] = None,
+    ) -> np.ndarray:
         t = float(now_s)
         out = np.full(5, self.max_range_m, dtype=np.float32)
+        if pos_xy is not None and yaw is not None:
+            pos = np.asarray(pos_xy, dtype=np.float64)[:2]
+            cos_yaw, sin_yaw = math.cos(float(yaw)), math.sin(float(yaw))
+            for point, ts in zip(self._world_hits, self._timestamps):
+                if point is None or ts is None or (t - ts) > self.ttl_s:
+                    continue
+                dx, dy = point - pos
+                body_x = cos_yaw * dx + sin_yaw * dy
+                body_y = -sin_yaw * dx + cos_yaw * dy
+                if body_x < 0.0:
+                    continue
+                diffs = np.abs(RAY_ANGLES_RAD - math.atan2(body_y, body_x))
+                idx = int(np.argmin(diffs))
+                if float(diffs[idx]) <= _MAX_BIN_DELTA_RAD:
+                    out[idx] = min(out[idx], math.hypot(body_x, body_y))
+            return out
+
         for i, ts in enumerate(self._timestamps):
             if ts is not None and (t - ts) <= self.ttl_s:
                 out[i] = self._ranges[i]
