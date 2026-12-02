@@ -255,3 +255,16 @@ def test_viewer_nav_passes_current_pose_to_scanner_update_and_query(monkeypatch)
     assert cmd == pytest.approx((0.1, 0.0, -0.2))
     assert head_scan == (0.3, 0.0)
     assert tof == 0.5
+
+
+def test_active_head_scanner_off_ray_clear_preserves_nearby_world_hit():
+    from sim.behaviors.active_head_scanner import ActiveHeadScanner
+
+    scanner = ActiveHeadScanner()
+    pos = np.array([0.5, 0.0], dtype=np.float32)
+    scanner.update(head_yaw_rad=0.0, head_pitch_rad=0.0, tof_range_m=0.25, now_s=1.0, pos_xy=pos, yaw=0.0)
+    scanner.update(head_yaw_rad=0.10, head_pitch_rad=0.0, tof_range_m=2.0, now_s=1.02, pos_xy=pos, yaw=0.0)
+    assert scanner.get_virtual_rays(1.04, pos, 0.0)[2] == pytest.approx(0.25, abs=1e-5)
+
+    scanner.update(head_yaw_rad=0.02, head_pitch_rad=0.0, tof_range_m=2.0, now_s=1.06, pos_xy=pos, yaw=0.0)
+    assert scanner.get_virtual_rays(1.08, pos, 0.0)[2] == pytest.approx(2.0, abs=1e-5)

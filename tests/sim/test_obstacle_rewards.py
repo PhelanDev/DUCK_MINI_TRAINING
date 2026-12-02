@@ -322,3 +322,34 @@ def test_compute_d_min_with_slalom_radii():
     sim.datas[0].qpos[0] = l2_pos[0] + 0.03
     sim.datas[0].qpos[1] = l2_pos[1]
     assert pytest.approx(sim._compute_d_min(env_idx=0), abs=1e-4) == 0.0
+
+
+def test_head_tof_filter_ignores_stage3_stairs_when_pitched_forward():
+    import mujoco
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(
+        stage=3,
+        terrain_mode="curriculum",
+        randomize_pillars=False,
+        num_envs=1,
+        num_threads=1,
+    )
+    try:
+        runner.reset()
+        d = runner.datas[0]
+        for pitch_deg in (15.0, 20.0):
+            pr = float(np.radians(pitch_deg))
+            d.qpos[:] = runner.model.qpos0
+            d.qpos[0], d.qpos[1], d.qpos[2] = 1.50, 0.0, 0.195
+            d.qpos[3:7] = [np.cos(pr / 2.0), 0.0, np.sin(pr / 2.0), 0.0]
+            mujoco.mj_forward(runner.model, d)
+            assert runner.get_head_tof_range(0) == pytest.approx(2.0, abs=1e-4)
+
+        d.qpos[:] = runner.model.qpos0
+        d.qpos[0], d.qpos[1], d.qpos[2] = 0.60, 0.086, 0.202
+        d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+        mujoco.mj_forward(runner.model, d)
+        assert runner.get_head_tof_range(0) < 1.0
+    finally:
+        runner.close()

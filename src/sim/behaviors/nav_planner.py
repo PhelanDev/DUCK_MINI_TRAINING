@@ -1,6 +1,7 @@
 """High-level 2D waypoint & 5-ray LiDAR gap steering planner for biped robot."""
 
 from dataclasses import dataclass
+import math
 from typing import Optional
 import numpy as np
 
@@ -26,6 +27,7 @@ class NavPlannerConfig:
     stop_dist: float = 0.18
     goal_tol: float = 0.15
     max_range: float = 2.0
+    robot_radius: float = 0.14
 
 
 class LidarWaypointPlanner:
@@ -60,6 +62,7 @@ class LidarWaypointPlanner:
         fwd_clearance = self.cfg.max_range
         all_blocked = False
         ranges = np.full(5, self.cfg.max_range, dtype=np.float32)
+        eff_ranges = ranges.copy()
 
         if lidar_ranges is not None:
             flat_lidar = np.asarray(lidar_ranges, dtype=np.float32).ravel()
@@ -69,14 +72,15 @@ class LidarWaypointPlanner:
                 ranges = np.clip(ranges, 0.0, self.cfg.max_range)
                 fwd_clearance = float(np.min(ranges[1:4]))  # center 3 rays (-15, 0, +15)
                 all_blocked = bool(np.all(ranges < self.cfg.safe_dist))
-
-                if np.any(ranges < self.cfg.safe_dist):
-                    # Balance free space vs goal direction; penalize blocked rays (< safe_dist)
-                    norm_ranges = ranges / max(self.cfg.max_range, 1e-4)
-                    ang_diffs = np.array([abs(wrap_to_pi(float(a - goal_bearing))) for a in RAY_ANGLES], dtype=np.float32)
-                    scores = norm_ranges - ang_diffs - 2.0 * (ranges < self.cfg.safe_dist)
-                    best_idx = int(np.argmax(scores))
-                    target_steer = float(RAY_ANGLES[best_idx])
+                eff_ranges = ranges.copy()
+                if self.cfg.robot_radius > 0.0:
+                    for i in range(5):
+                        d_i = float(ranges[i])
+                        if d_i < self.cfg.safe_dist:
+                            half_ang = math.asin(min(1.0, self.cfg.robot_radius / max(d_i, 1e-3)))
+                            for j in range(5):
+                                if i != j and abs(float(RAY_ANGLES[j] - RAY_ANGLES[i])) <= half_ang:
+                                    eff_ranges[j] = min(eff_ranges[j], ranges[i])
 
         # Velocity scaling: hard stop when blocked ahead or boxed in on all rays
         if all_blocked or fwd_clearance <= self.cfg.stop_dist:
@@ -88,7 +92,21 @@ class LidarWaypointPlanner:
             wz = float(np.clip(turn_sign * self.cfg.max_wz * 0.5, -self.cfg.max_wz, self.cfg.max_wz))
             return np.array([vx, vy, wz], dtype=np.float32)
 
-        clearance_scale = float(np.clip(fwd_clearance / max(self.cfg.safe_dist, 1e-4), 0.2, 1.0))
+        if np.any(eff_ranges < self.cfg.safe_dist):
+            if np.all(eff_ranges < self.cfg.safe_dist):
+                right_clearance = float(np.min(ranges[:2]))
+                left_clearance = float(np.min(ranges[3:]))
+                target_steer = float(RAY_ANGLES[4] if left_clearance >= right_clearance else RAY_ANGLES[0])
+            else:
+                # Balance free space vs goal direction; penalize blocked rays (< safe_dist)
+                norm_ranges = eff_ranges / max(self.cfg.max_range, 1e-4)
+                ang_diffs = np.array([abs(wrap_to_pi(float(a - goal_bearing))) for a in RAY_ANGLES], dtype=np.float32)
+                scores = norm_ranges - ang_diffs - 2.0 * (eff_ranges < self.cfg.safe_dist)
+                best_idx = int(np.argmax(scores))
+                target_steer = float(RAY_ANGLES[best_idx])
+
+        eff_fwd_clearance = float(np.min(eff_ranges[1:4]))
+        clearance_scale = float(np.clip(eff_fwd_clearance / max(self.cfg.safe_dist, 1e-4), 0.35, 1.0))
         heading_scale = max(0.0, float(np.cos(target_steer)))
         dist_scale = min(1.0, dist)
 

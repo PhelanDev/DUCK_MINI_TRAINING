@@ -341,7 +341,72 @@ def test_curriculum_stage3_nav_planner_uses_expected_safe_distance():
 
     runner = ParallelSimRunner(stage=3, terrain_mode="curriculum", num_envs=1, num_threads=1)
     try:
-        assert runner.nav_planner.cfg.safe_dist == pytest.approx(0.40)
+        assert runner.nav_planner.cfg.safe_dist == pytest.approx(0.55)
+        assert runner.nav_planner.cfg.robot_radius == pytest.approx(0.16)
+    finally:
+        runner.close()
+
+
+def test_nav_planner_inflates_adjacent_ray_for_robot_footprint():
+    planner = LidarWaypointPlanner(NavPlannerConfig(safe_dist=0.55, max_vx=0.25, max_wz=0.55, robot_radius=0.16))
+    cmd = planner.compute_command(
+        pos_xy=np.zeros(2, dtype=np.float32),
+        yaw=0.0,
+        goal_xy=np.array([2.0, 0.0], dtype=np.float32),
+        lidar_ranges=np.array([2.0, 2.0, 2.0, 0.25, 2.0], dtype=np.float32),
+    )
+    assert cmd[2] < -0.15
+    assert cmd[0] > 0.05
+
+
+def test_stage3_scanner_and_planner_clear_pillars_without_deadlock():
+    import mujoco
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(
+        stage=3,
+        terrain_mode="curriculum",
+        randomize_pillars=False,
+        nav_goal_xy=(4.5, 0.0),
+        num_envs=1,
+        num_threads=1,
+    )
+    try:
+        runner.reset()
+        d = runner.datas[0]
+        x, y, yaw = 0.0, 0.0, 0.0
+        dt = runner.control_dt
+        active_gids = [g for g in runner.obstacle_geom_ids if runner.model.geom_pos[g, 2] > 0.0]
+        pillar_hit = False
+        edge_fall = False
+        for step in range(900):
+            t = step * dt
+            hy, hp = runner.head_scanners[0].desired_head_angles("SCAN_NAV", t)
+            d.qpos[0], d.qpos[1], d.qpos[2] = x, y, 0.202
+            d.qpos[3:7] = [np.cos(yaw / 2.0), 0.0, 0.0, np.sin(yaw / 2.0)]
+            d.qpos[7], d.qpos[8] = hy, hp
+            mujoco.mj_forward(runner.model, d)
+            runner.episode_steps[0] = step
+            runner.update_nav_commands([0])
+            vx, _, wz = runner.commands[0]
+            nx = x + float(vx) * 0.85 * float(np.cos(yaw)) * dt
+            ny = y + float(vx) * 0.85 * float(np.sin(yaw)) * dt
+            nyaw = float(np.arctan2(np.sin(yaw + float(wz) * 0.55 * dt), np.cos(yaw + float(wz) * 0.55 * dt)))
+            if any(
+                np.hypot(nx - runner.model.geom_pos[g, 0], ny - runner.model.geom_pos[g, 1])
+                < runner.model.geom_size[g, 0] + 0.088
+                for g in active_gids
+            ):
+                pillar_hit = True
+                yaw = nyaw
+            else:
+                x, y, yaw = nx, ny, nyaw
+            if runner.stair_min_x <= x <= runner.stair_max_x and abs(y) > (runner.stair_half_w + 0.04):
+                edge_fall = True
+                break
+        assert x >= 1.80
+        assert not pillar_hit
+        assert not edge_fall
     finally:
         runner.close()
 

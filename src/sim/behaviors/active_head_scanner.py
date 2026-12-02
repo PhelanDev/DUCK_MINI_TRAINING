@@ -56,14 +56,33 @@ class ActiveHeadScanner:
             projected = self.max_range_m
         else:
             projected = min(self.max_range_m, max(0.0, rng * math.cos(pitch)))
-        self._ranges[idx] = projected
-        self._timestamps[idx] = float(now_s)
-        self._world_hits[idx] = None
-        if pos_xy is not None and yaw is not None and projected < self.max_range_m:
+        if pos_xy is not None and yaw is not None:
             world_angle = float(yaw) + head_yaw
-            self._world_hits[idx] = np.asarray(pos_xy, dtype=np.float64)[:2] + projected * np.array(
-                [math.cos(world_angle), math.sin(world_angle)]
-            )
+            if projected < self.max_range_m:
+                self._ranges[idx] = projected
+                self._timestamps[idx] = float(now_s)
+                self._world_hits[idx] = np.asarray(pos_xy, dtype=np.float64)[:2] + projected * np.array(
+                    [math.cos(world_angle), math.sin(world_angle)]
+                )
+            else:
+                prev_pt = self._world_hits[idx]
+                should_clear = prev_pt is None
+                if prev_pt is not None:
+                    dxy = prev_pt - np.asarray(pos_xy, dtype=np.float64)[:2]
+                    if math.hypot(float(dxy[0]), float(dxy[1])) <= 1e-6:
+                        should_clear = True
+                    else:
+                        pt_ang = math.atan2(float(dxy[1]), float(dxy[0]))
+                        delta = math.atan2(math.sin(pt_ang - world_angle), math.cos(pt_ang - world_angle))
+                        should_clear = abs(delta) <= math.radians(3.0)
+                if should_clear:
+                    self._ranges[idx] = projected
+                    self._timestamps[idx] = float(now_s)
+                    self._world_hits[idx] = None
+        else:
+            self._ranges[idx] = projected
+            self._timestamps[idx] = float(now_s)
+            self._world_hits[idx] = None
 
     def get_virtual_rays(
         self,

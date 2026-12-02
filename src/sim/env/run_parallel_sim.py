@@ -141,7 +141,7 @@ def extract_filtered_head_tof_range(
     site_id: int = -1,
     sensor_adr: int = 28,
 ) -> float:
-    """Extract single brow head_tof rangefinder distance (m) with floor-hit filter."""
+    """Extract single brow head_tof rangefinder distance (m) with floor/stair-hit filter (z_hit <= 0.045)."""
     if sensor_adr < 0 or len(data.sensordata) <= sensor_adr:
         return float(lidar_max)
     raw = float(data.sensordata[sensor_adr])
@@ -149,7 +149,7 @@ def extract_filtered_head_tof_range(
         return float(lidar_max)
     if site_id != -1 and hasattr(data, "site_xpos") and hasattr(data, "site_xmat"):
         z_hit = float(data.site_xpos[site_id, 2]) + raw * float(data.site_xmat[site_id, 8])
-        if z_hit <= 0.012:
+        if z_hit <= 0.045:
             return float(lidar_max)
     return float(raw)
 
@@ -535,7 +535,7 @@ class ParallelSimRunner:
                 nav_planner_cfg
                 if nav_planner_cfg is not None
                 else (
-                    NavPlannerConfig(safe_dist=0.40, max_vx=0.25, max_wz=0.55)
+                    NavPlannerConfig(safe_dist=0.55, max_vx=0.25, max_wz=0.55, robot_radius=0.16)
                     if self.terrain_mode == "curriculum"
                     else None
                 )
