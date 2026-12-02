@@ -169,11 +169,11 @@ class MicroDuck8DoFConfig:
             "head_yaw": 0.15,
             "head_pitch": 0.15,
             "left_hip_roll": 0.38,
-            "left_hip_pitch": 0.55,
-            "left_knee_pitch": 0.65,
+            "left_hip_pitch": 0.72,
+            "left_knee_pitch": 0.72,
             "right_hip_roll": 0.38,
-            "right_hip_pitch": 0.55,
-            "right_knee_pitch": 0.65,
+            "right_hip_pitch": 0.72,
+            "right_knee_pitch": 0.72,
         }
     )
 
@@ -198,7 +198,7 @@ class MicroDuck8DoFConfig:
             "corridor_clearance": 0.4,
             "sigma_obs": 0.3,
             "foot_clearance": 250.0,
-            "target_foot_height": 0.028,
+            "target_foot_height": 0.022,
             "foot_lift_reward": 1.4,
             "stumble": 1.5,
             "w_centering": 1.5,
@@ -459,7 +459,7 @@ def compute_reference_gait_targets(
     clock_cos: Union[float, np.ndarray],
     roll_amp: float = 0.18,
     pitch_amp: float = 0.12,
-    knee_amp: float = 0.38,
+    knee_amp: float = 0.52,
 ) -> np.ndarray:
     """Compute phase-locked 8D reference joint targets synchronized with gait_sync."""
     c_sin = np.asarray(clock_sin, dtype=np.float32)
@@ -1061,7 +1061,7 @@ def compute_rewards(
 
     # 9. Foot clearance reward, positive lift reward & stumble penalty
     if foot_z is not None and foot_vel_xy is not None and foot_contact_forces is not None:
-        target_h = weights.get("target_foot_height", 0.028)
+        target_h = weights.get("target_foot_height", 0.022)
         r_clearance, r_stumble = compute_foot_clearance_and_stumble(
             foot_z=foot_z,
             foot_vel_xy=foot_vel_xy,
@@ -1071,13 +1071,13 @@ def compute_rewards(
         z_lift = np.asarray(foot_z, dtype=np.float32)
         fz_abs = np.abs(np.asarray(foot_contact_forces, dtype=np.float32)[..., 2])
         is_swing_lift = (fz_abs < 1.0).astype(np.float32)
-        lift_prog = np.clip((z_lift - 0.006) / max(float(target_h) - 0.006, 1e-4), 0.0, 1.0)
+        lift_prog = np.clip((z_lift - 0.004) / max(float(target_h) - 0.004, 1e-4), 0.0, 1.0)
         raw_lift = np.sum(lift_prog * is_swing_lift, axis=-1)
         if is_batch:
-            lift_gate = (active_walk & (vel_x > 0.02) & (~is_double_dwell)).astype(np.float32)
+            lift_gate = (active_walk & (vel_x > 0.02)).astype(np.float32)
             r_foot_lift = (raw_lift * lift_gate * r_upright).astype(np.float32)
         else:
-            lift_gate = 1.0 if (active_walk and float(vel_x) > 0.02 and not is_double_dwell) else 0.0
+            lift_gate = 1.0 if (active_walk and float(vel_x) > 0.02) else 0.0
             r_foot_lift = float(raw_lift * lift_gate * float(r_upright))
     else:
         r_clearance = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0

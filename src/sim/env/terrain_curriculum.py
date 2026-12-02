@@ -46,13 +46,13 @@ FRONT_SLALOM_PILLARS: Tuple[str, ...] = (
 )
 
 _BASE_STAIR_X: Dict[str, float] = {
-    "stair_step_1": 1.40,
-    "stair_step_2": 1.52,
-    "stair_step_3": 1.64,
-    "stair_platform": 1.86,
-    "stair_dn_1": 2.08,
-    "stair_dn_2": 2.20,
-    "floor_exit": 2.66,
+    "stair_step_1": 1.51,
+    "stair_step_2": 1.73,
+    "stair_step_3": 1.95,
+    "stair_platform": 2.24,
+    "stair_dn_1": 2.53,
+    "stair_dn_2": 2.75,
+    "floor_exit": 3.26,
 }
 
 _STAIR_MULTIPLIERS: Dict[str, int] = {
@@ -89,9 +89,9 @@ STAGES: List[Stage] = [
     Stage(
         stage_id=1,
         pillar_scale=0.0,
-        stair_step_h=0.008,
-        description="Stage 1 [Map 1]: Dedicated staircase (+8mm/step, +24mm landing, 0 pillars)",
-        stair_x_offset=-0.74,
+        stair_step_h=0.006,
+        description="Stage 1 [Map 1]: Dedicated staircase (+6mm/step, +18mm landing, 22cm treads, 0 pillars)",
+        stair_x_offset=-0.80,
         active_pillars=(),
         map_name="map1_stairs",
     ),
@@ -107,9 +107,9 @@ STAGES: List[Stage] = [
     Stage(
         stage_id=3,
         pillar_scale=0.86,
-        stair_step_h=0.012,
-        description="Stage 3 [Map 3]: Full gauntlet (8 slalom pillars -> +12mm/step high stairs)",
-        stair_x_offset=0.31,
+        stair_step_h=0.010,
+        description="Stage 3 [Map 3]: Full gauntlet (8 slalom pillars -> +10mm/step high stairs)",
+        stair_x_offset=0.20,
         active_pillars=FRONT_SLALOM_PILLARS,
         map_name="map3_gauntlet",
     ),
@@ -303,9 +303,9 @@ def next_stage(
 
 _STAIR_ONLY_H: Dict[int, Tuple[float, float]] = {
     0: (-0.020, 0.0),
-    1: (0.008, -0.74),
-    2: (0.010, -0.74),
-    3: (0.012, -0.74),
+    1: (0.006, -0.80),
+    2: (0.008, -0.80),
+    3: (0.010, -0.80),
 }
 
 

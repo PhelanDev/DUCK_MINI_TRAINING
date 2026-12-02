@@ -59,14 +59,14 @@ def test_apply_stage_separates_four_dedicated_maps():
         half_h = model.geom_size[gid, 1] if model.geom_type[gid] == mujoco.mjtGeom.mjGEOM_CYLINDER else model.geom_size[gid, 2]
         return float(model.geom_pos[gid, 2] + half_h)
 
-    # Stage 1 [Map 1]: dedicated stairs starting around X=0.66m, 0 pillars
+    # Stage 1 [Map 1]: dedicated stairs starting at X=0.60m (center 0.71m), 0 pillars
     apply_stage(model, stage=1)
-    assert get_top_z("stair_step_1") == pytest.approx(0.008, abs=1e-4)
-    assert get_top_z("stair_step_2") == pytest.approx(0.016, abs=1e-4)
-    assert get_top_z("stair_step_3") == pytest.approx(0.024, abs=1e-4)
-    assert get_top_z("stair_platform") == pytest.approx(0.024, abs=1e-4)
+    assert get_top_z("stair_step_1") == pytest.approx(0.006, abs=1e-4)
+    assert get_top_z("stair_step_2") == pytest.approx(0.012, abs=1e-4)
+    assert get_top_z("stair_step_3") == pytest.approx(0.018, abs=1e-4)
+    assert get_top_z("stair_platform") == pytest.approx(0.018, abs=1e-4)
     gid_s1 = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "stair_step_1")
-    assert float(model.geom_pos[gid_s1, 0]) == pytest.approx(0.66, abs=1e-4)
+    assert float(model.geom_pos[gid_s1, 0]) == pytest.approx(0.71, abs=1e-4)
     for p_name in ALL_PILLAR_NAMES:
         gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, p_name)
         assert float(model.geom_pos[gid, 2]) <= -0.5
@@ -82,12 +82,12 @@ def test_apply_stage_separates_four_dedicated_maps():
     gid_l2c = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "pillar_l2_center")
     assert float(model.geom_pos[gid_l2c, 0]) == pytest.approx(1.12 * 1.05, abs=1e-4)
 
-    # Stage 3 [Map 3]: front 8 pillars cleanly before high +12mm/step stairs (no overlap!)
+    # Stage 3 [Map 3]: front 8 pillars cleanly before high +10mm/step stairs (no overlap!)
     apply_stage(model, stage=3)
-    assert get_top_z("stair_step_1") == pytest.approx(0.012, abs=1e-4)
-    assert get_top_z("stair_step_2") == pytest.approx(0.024, abs=1e-4)
-    assert get_top_z("stair_step_3") == pytest.approx(0.036, abs=1e-4)
-    assert get_top_z("stair_platform") == pytest.approx(0.036, abs=1e-4)
+    assert get_top_z("stair_step_1") == pytest.approx(0.010, abs=1e-4)
+    assert get_top_z("stair_step_2") == pytest.approx(0.020, abs=1e-4)
+    assert get_top_z("stair_step_3") == pytest.approx(0.030, abs=1e-4)
+    assert get_top_z("stair_platform") == pytest.approx(0.030, abs=1e-4)
     stair_start_x = float(model.geom_pos[gid_s1, 0] - model.geom_size[gid_s1, 0])
     max_front_pillar_x = max(
         float(model.geom_pos[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, p), 0])
@@ -264,3 +264,76 @@ def test_flat_and_stairs_submerge_pillars_and_stage1_enforces_yaw_fallen():
         assert bool(infos_s[0]["yaw_fallen"]) is True and bool(dones_s[0]) is True
     finally:
         stairs_runner.close()
+
+
+def test_runner_swing_clearance_tracks_per_stride_peak_not_tick_average():
+    """Swing clearance metric reports per-stride peak (>=0.06s swings) rather than tick-averaged noise."""
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(model_path="src/robot/cyberduck_v2.xml", num_envs=1, stage=0, terrain_mode="curriculum", decimation=10)
+    try:
+        runner.reset()
+        runner.commands[0] = [0.22, 0.0, 0.0]
+        runner._step_subrange = lambda idx, tgt: None  # keep pose/root untouched while injecting synthetic swing
+        orig_extract = runner._extract_obs
+
+        def step_with_contact_and_clr(left_contact: bool, clr_val: float):
+            runner.datas[0].sensordata[10] = 5.0 if left_contact else 0.0
+            runner.datas[0].sensordata[11] = 8.0
+
+            def patched_extract(i):
+                obs = orig_extract(i)
+                obs[33] = 1.0 if left_contact else 0.0
+                obs[34] = 1.0
+                return obs
+
+            runner._extract_obs = patched_extract
+            runner._compute_sole_clearance = lambda: np.array([[clr_val, 0.0]], dtype=np.float32)
+            runner.step(np.zeros((1, 8), dtype=np.float32))
+
+        # 5-tick real swing (5 * 0.02s = 0.10s >= 0.06s) peaking at 19mm
+        for clr in (0.002, 0.008, 0.019, 0.008, 0.002):
+            step_with_contact_and_clr(False, clr)
+        step_with_contact_and_clr(True, 0.0)
+        assert runner.get_mean_swing_clearance() == pytest.approx(0.019, abs=1e-4)
+
+        # 1-tick micro-chatter (< 0.06s) at 40mm must NOT corrupt the recorded stride peak
+        step_with_contact_and_clr(False, 0.040)
+        step_with_contact_and_clr(True, 0.0)
+        assert runner.get_mean_swing_clearance() == pytest.approx(0.019, abs=1e-4)
+    finally:
+        runner.close()
+
+
+def test_stair_treads_support_rigid_sole_with_wide_margin():
+    """Stair treads >= 0.22m support 0.082m rigid sole cleanly on Stage 1 (+6mm/step) and Stage 3 (+10mm/step)."""
+    model = mujoco.MjModel.from_xml_path("src/robot/cyberduck_v2.xml")
+    for s_name in ("stair_step_1", "stair_step_2", "stair_step_3", "stair_dn_1", "stair_dn_2"):
+        gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, s_name)
+        assert gid != -1
+        tread_depth = 2.0 * float(model.geom_size[gid, 0])
+        assert tread_depth >= 0.22 - 1e-6, f"{s_name} tread {tread_depth:.3f}m < 0.22m"
+
+    def top_z(name: str) -> float:
+        g = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
+        return float(model.geom_pos[g, 2] + model.geom_size[g, 2])
+
+    apply_stage(model, stage=1)
+    gid_s1 = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "stair_step_1")
+    s1_start = float(model.geom_pos[gid_s1, 0] - model.geom_size[gid_s1, 0])
+    assert s1_start == pytest.approx(0.60, abs=1e-4)
+    assert top_z("stair_step_1") == pytest.approx(0.006, abs=1e-4)
+    assert top_z("stair_step_2") == pytest.approx(0.012, abs=1e-4)
+    assert top_z("stair_step_3") == pytest.approx(0.018, abs=1e-4)
+
+    apply_stage(model, stage=3)
+    s3_start = float(model.geom_pos[gid_s1, 0] - model.geom_size[gid_s1, 0])
+    max_front_pillar_x = max(
+        float(model.geom_pos[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, p), 0])
+        for p in FRONT_SLALOM_PILLARS
+    )
+    assert max_front_pillar_x < s3_start - 0.15
+    assert top_z("stair_step_1") == pytest.approx(0.010, abs=1e-4)
+    assert top_z("stair_step_2") == pytest.approx(0.020, abs=1e-4)
+    assert top_z("stair_step_3") == pytest.approx(0.030, abs=1e-4)
+

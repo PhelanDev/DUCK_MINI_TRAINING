@@ -1028,6 +1028,34 @@ def test_stair_stage_promotion_caps_learning_rate_and_labels_best_ckpt(monkeypat
     assert res["metrics"]["learning_rate"] <= 2e-4
 
 
+def test_stage_promotion_refreshes_collapsed_log_std_and_lr(monkeypatch, tmp_path):
+    """Advancing stage refreshes collapsed log_std floor (>= 0.22) and LR into [0.5*base, base]."""
+    import tools.train.train_ppo as ppo_mod
+
+    save_p = tmp_path / "refresh_ppo.pt"
+    ppo_mod.train_ppo(
+        model_path="src/robot/cyberduck_v2.xml",
+        num_envs=2, rollout_steps=4, mini_batch_size=4, num_epochs=1,
+        max_iterations=1, learning_rate=3e-4, save_path=str(save_p), device="cpu", verbose=False,
+    )
+    ckpt = torch.load(str(save_p), map_location="cpu", weights_only=False)
+    ckpt["model_state_dict"]["log_std"] = torch.full((8,), -2.5, dtype=torch.float32)
+    ckpt["learning_rate"] = 2e-5
+    torch.save(ckpt, save_p)
+
+    monkeypatch.setattr(ppo_mod, "next_stage", lambda **kw: (1, 0))
+    res = ppo_mod.train_ppo(
+        model_path="src/robot/cyberduck_v2.xml",
+        num_envs=2, rollout_steps=4, mini_batch_size=4, num_epochs=1,
+        max_iterations=1, learning_rate=3e-4, target_kl=0.0,
+        resume=True, save_path=str(save_p), device="cpu", verbose=False,
+    )
+    assert res["stage"] == 1
+    assert res["metrics"]["action_std_mean"] >= 0.22 - 1e-3
+    assert res["metrics"]["action_std_mean"] <= math.exp(-1.05) + 1e-4
+    assert 0.5 * 3e-4 - 1e-9 <= res["metrics"]["learning_rate"] <= 3e-4 + 1e-9
+
+
 def test_corrupted_best_checkpoint_does_not_crash(tmp_path):
     """Corrupted _best.pt is gracefully handled without crash and training completes."""
     import tools.train.train_ppo as ppo_mod
@@ -1461,6 +1489,39 @@ def test_evaluate_deterministic_rollout_returns_metrics_and_logs(tmp_path, capsy
     out = capsys.readouterr().out
     assert "DetDistX:" in out
     assert "DetRew:" in out
+
+
+def test_evaluate_deterministic_rollout_preserves_nav_planner_commands(monkeypatch):
+    """On active nav stages (Stage 2/3), deterministic eval preserves ToF planner wz instead of zeroing it."""
+    from sim.env.run_parallel_sim import ParallelSimRunner
+    from tools.train.train_ppo import ActorCritic, RunningMeanStd, evaluate_deterministic_rollout
+
+    runner = ParallelSimRunner(model_path="src/robot/cyberduck_v2.xml", num_envs=1, stage=2, terrain_mode="curriculum")
+    try:
+        observed_cmds = []
+
+        def fake_nav(env_indices=None, lidar_obs=None):
+            runner.commands[0] = [0.20, 0.0, 0.45]
+
+        monkeypatch.setattr(runner, "update_nav_commands", fake_nav)
+        model = ActorCritic(obs_dim=37, action_dim=8, hidden_dim=64, critic_obs_dim=48)
+        rms = RunningMeanStd(shape=37, clip=10.0)
+        orig_norm = rms.normalize
+
+        def spy_norm(x):
+            observed_cmds.append(np.array(x[0, 6:9], dtype=np.float32))
+            return orig_norm(x)
+
+        monkeypatch.setattr(rms, "normalize", spy_norm)
+        evaluate_deterministic_rollout(
+            model=model, obs_rms=rms, model_path=runner.model_path,
+            stage=2, terrain_mode="curriculum", max_steps=5, num_episodes=1, eval_runner=runner,
+        )
+        assert any(abs(float(cmd[2]) - 0.45) < 1e-5 for cmd in observed_cmds[1:]), (
+            f"Expected planner wz=0.45 preserved in policy input obs, got {observed_cmds}"
+        )
+    finally:
+        runner.close()
 
 
 def test_atomic_torch_save_replaces_cleanly(tmp_path):

@@ -165,7 +165,7 @@ def compute_locomotion_rewards_torch(
     sync = (1.0 - (foot_contact_binary[:, 0] - (clock_sin < 0.0).to(dt)).abs()) + (1.0 - (foot_contact_binary[:, 1] - (clock_sin >= 0.0).to(dt)).abs())
     gait_gate = ((vx > 0.02) & is_moving_cmd).to(dt) * (1.0 - is_double_dwell.to(dt)) * ((foot_contact_binary.sum(dim=-1)) > 0.0).to(dt)
     l_lift, r_lift = torch.clamp(clock_sin, min=0.0).square(), torch.clamp(-clock_sin, min=0.0).square()
-    ref_legs = torch.stack((0.09 * l_lift + 0.18 * r_lift, -0.15 - 0.38 * l_lift + 0.12 * clock_cos, 0.15 + 0.38 * l_lift, -0.18 * l_lift - 0.09 * r_lift, -0.15 - 0.38 * r_lift - 0.12 * clock_cos, 0.15 + 0.38 * r_lift), dim=-1)
+    ref_legs = torch.stack((0.09 * l_lift + 0.18 * r_lift, -0.15 - 0.52 * l_lift + 0.12 * clock_cos, 0.15 + 0.52 * l_lift, -0.18 * l_lift - 0.09 * r_lift, -0.15 - 0.52 * r_lift - 0.12 * clock_cos, 0.15 + 0.52 * r_lift), dim=-1)
     r_imit = torch.exp(-(joint_pos[:, 2:8] - ref_legs).square().sum(dim=-1) / 0.15)
 
     terms: Dict[str, torch.Tensor] = {

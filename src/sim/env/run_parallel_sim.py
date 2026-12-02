@@ -176,7 +176,7 @@ def update_gait_hysteresis_state(
     swing_clear_time: np.ndarray,
     swing_clear_steps: np.ndarray,
     dt: float,
-    clearance_thresh: float = 0.014,
+    clearance_thresh: float = 0.008,
     min_swing_time: float = 0.04,
     min_swing_steps: int = 2,
 ) -> np.ndarray:
@@ -392,6 +392,7 @@ class ParallelSimRunner:
         self.completed_swing_clearances: deque = deque(maxlen=100)
         self.ep_swing_clr_sum = np.zeros(self.num_envs, dtype=np.float64)
         self.ep_swing_clr_count = np.zeros(self.num_envs, dtype=np.int32)
+        self.cur_swing_peak = np.zeros((self.num_envs, 2), dtype=np.float64)
         self.feet_air_time = np.zeros((self.num_envs, 2), dtype=np.float32)
         self.last_feet_contact = np.ones((self.num_envs, 2), dtype=bool)
         self.double_support_time = np.zeros(self.num_envs, dtype=np.float64)
@@ -942,6 +943,7 @@ class ParallelSimRunner:
         self.swing_clear_steps[env_idx] = 0
         self.ep_swing_clr_sum[env_idx] = 0.0
         self.ep_swing_clr_count[env_idx] = 0
+        self.cur_swing_peak[env_idx] = 0.0
         self.head_scanners[env_idx].reset()
         self.episode_steps[env_idx] = 0
         self.feet_air_time[env_idx] = 0.0
@@ -1522,11 +1524,13 @@ class ParallelSimRunner:
             & (self.cmd_modes != int(LocomotionMode.SIT))
             & (self.cmd_modes != int(LocomotionMode.LIE))
         )
-        swing_any = (~curr_contact[:, 0]) | (~curr_contact[:, 1])
-        swing_clr_step = np.where(swing_any, np.max(sole_clearance * (~curr_contact), axis=-1), 0.0)
-        swing_clr_mask = active_walk & swing_any
-        self.ep_swing_clr_sum = np.where(swing_clr_mask, self.ep_swing_clr_sum + swing_clr_step, self.ep_swing_clr_sum)
-        self.ep_swing_clr_count = np.where(swing_clr_mask, self.ep_swing_clr_count + 1, self.ep_swing_clr_count)
+        in_swing = active_walk[:, None] & (~curr_contact)
+        self.cur_swing_peak = np.where(in_swing, np.maximum(self.cur_swing_peak, sole_clearance), self.cur_swing_peak)
+        valid_stride_td = active_walk[:, None] & touchdown & (self.feet_air_time >= 0.06 - 1e-7)
+        if np.any(valid_stride_td):
+            self.ep_swing_clr_sum += np.sum(np.where(valid_stride_td, self.cur_swing_peak, 0.0), axis=-1)
+            self.ep_swing_clr_count += np.sum(valid_stride_td, axis=-1).astype(np.int32)
+        self.cur_swing_peak[curr_contact | (~active_walk[:, None])] = 0.0
         swing_valid = update_gait_hysteresis_state(
             active_walk=active_walk,
             body_vx=base_lin_vel_body[:, 0],
@@ -1743,7 +1747,7 @@ class ParallelSimRunner:
                     self.completed_ep_lens.append(int(self.episode_steps[i]))
                     self.completed_distances_x.append(float(root_x[i]))
                     self.completed_distances_y.append(float(root_y[i]))
-                    ep_clr = float(self.ep_swing_clr_sum[i] / self.ep_swing_clr_count[i]) if self.ep_swing_clr_count[i] > 0 else 0.0
+                    ep_clr = self._episode_swing_clearance(i, bool(active_walk[i]), curr_contact[i])
                     self.completed_swing_clearances.append(ep_clr)
                     next_obs[i] = self.reset_env(i)
                 if self.num_envs > 1 and np.all(dones):
@@ -1799,7 +1803,7 @@ class ParallelSimRunner:
                 self.completed_ep_lens.append(int(self.episode_steps[i]))
                 self.completed_distances_x.append(float(root_x[i]))
                 self.completed_distances_y.append(float(root_y[i]))
-                ep_clr = float(self.ep_swing_clr_sum[i] / self.ep_swing_clr_count[i]) if self.ep_swing_clr_count[i] > 0 else 0.0
+                ep_clr = self._episode_swing_clearance(i, bool(active_walk[i]), curr_contact[i])
                 self.completed_swing_clearances.append(ep_clr)
                 infos[i]["episode_length"] = int(self.episode_steps[i])
                 infos[i]["distance_x"] = float(root_x[i])
@@ -1836,13 +1840,26 @@ class ParallelSimRunner:
             return float(np.mean(self.completed_distances_y))
         return float(np.mean([d.qpos[1] for d in self.datas]))
 
+    def _episode_swing_clearance(self, env_idx: int, active_walk_flag: bool, contact_row: np.ndarray) -> float:
+        """Compute completed-episode mean peak swing clearance (falling back to mature in-flight peak)."""
+        if self.ep_swing_clr_count[env_idx] > 0:
+            return float(self.ep_swing_clr_sum[env_idx] / self.ep_swing_clr_count[env_idx])
+        mature_air = active_walk_flag & (~contact_row) & (self.feet_air_time[env_idx] >= 0.06 - 1e-7)
+        if np.any(mature_air):
+            return float(np.max(np.where(mature_air, self.cur_swing_peak[env_idx], 0.0)))
+        return 0.0
+
     def get_mean_swing_clearance(self) -> float:
-        """Return average swinging-sole clearance (m) from completed episodes (or active envs if empty)."""
+        """Return average per-stride peak swinging-sole clearance (m) from completed or active strides."""
         if len(self.completed_swing_clearances) > 0:
             return float(np.mean(self.completed_swing_clearances))
         valid = self.ep_swing_clr_count > 0
         if np.any(valid):
             return float(np.mean(self.ep_swing_clr_sum[valid] / self.ep_swing_clr_count[valid]))
+        active_peaks = np.max(self.cur_swing_peak, axis=-1)
+        pos_peaks = active_peaks > 0.0
+        if np.any(pos_peaks):
+            return float(np.mean(active_peaks[pos_peaks]))
         return 0.0
 
     def get_success_rate(self, min_dist: float = 1.5) -> float:

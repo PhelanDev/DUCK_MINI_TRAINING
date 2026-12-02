@@ -135,15 +135,15 @@ def test_mg996r_sole_clearance_and_reference_gait_contract():
     from sim.env.symmetry import mirror_actions_8
 
     cfg = MicroDuck8DoFConfig()
-    assert cfg.REWARD_WEIGHTS["target_foot_height"] == pytest.approx(0.028)
+    assert cfg.REWARD_WEIGHTS["target_foot_height"] == pytest.approx(0.022)
     assert cfg.REWARD_WEIGHTS["foot_clearance"] == pytest.approx(250.0)
     assert cfg.REWARD_WEIGHTS["foot_lift_reward"] == pytest.approx(1.4)
     assert cfg.REWARD_WEIGHTS["ang_vel_xy_penalty"] == pytest.approx(-0.15)
     assert cfg.REWARD_WEIGHTS["joint_vel_penalty"] == pytest.approx(-0.004)
     assert cfg.REWARD_WEIGHTS["fall_penalty"] == pytest.approx(-15.0)
     assert cfg.RESIDUAL_ACTION_SCALE["left_hip_roll"] == pytest.approx(0.38)
-    assert cfg.RESIDUAL_ACTION_SCALE["left_hip_pitch"] == pytest.approx(0.55)
-    assert cfg.RESIDUAL_ACTION_SCALE["left_knee_pitch"] == pytest.approx(0.65)
+    assert cfg.RESIDUAL_ACTION_SCALE["left_hip_pitch"] == pytest.approx(0.72)
+    assert cfg.RESIDUAL_ACTION_SCALE["left_knee_pitch"] == pytest.approx(0.72)
 
     # Reference gait uses C1 bell curve (smooth liftoff, zero impact shock) and apex >= 0.50 rad
     q_zero = compute_reference_gait_targets(0.0, 1.0)
@@ -175,13 +175,13 @@ def test_mg996r_sole_clearance_and_reference_gait_contract():
         runner.reset()
         runner.datas[0].qvel[0] = 0.20
         mujoco.mj_forward(runner.model, runner.datas[0])
-        # Synthetic swing with left foot lifted 0.028m sole clearance above floor
+        # Synthetic swing with left foot lifted 0.022m sole clearance above floor
         runner._extract_foot_dynamics = lambda: (
-            np.array([[0.038, 0.010]], dtype=np.float32),
+            np.array([[0.032, 0.010]], dtype=np.float32),
             np.array([[[0.25, 0.0], [0.0, 0.0]]], dtype=np.float32),
             np.array([[[0.0, 0.0, 0.0], [0.0, 0.0, 6.0]]], dtype=np.float32),
         )
-        runner._compute_sole_clearance = lambda: np.array([[0.028, 0.0]], dtype=np.float32)
+        runner._compute_sole_clearance = lambda: np.array([[0.022, 0.0]], dtype=np.float32)
         _, _, _, infos = runner.step(np.zeros((1, 8), dtype=np.float32))
         assert infos[0]["reward_components"]["foot_clearance"] == pytest.approx(0.0, abs=1e-6)
         assert infos[0]["reward_components"]["foot_lift_reward"] == pytest.approx(1.4, abs=0.05)
@@ -256,4 +256,62 @@ def test_ang_vel_xy_damping_and_tilted_lift_gating():
     assert terms_calm["ang_vel_xy_penalty"] == pytest.approx(0.0)
     assert terms_wobbly["ang_vel_xy_penalty"] == pytest.approx(-0.30, abs=1e-4)
     assert tilted_wobbly["foot_lift_reward"] < 0.70 * upright_calm["foot_lift_reward"]
+
+
+def test_foot_lift_reward_monotonic_during_dwell_and_upright_kinematic_reach():
+    """Smooth lift gradient works even during dwell and upright pose reaches >= 20mm sole clearance."""
+    import mujoco
+    from robot.robot_spec import MODEL_PATH
+    from sim.env.env_config import MicroDuck8DoFConfig
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    common = dict(
+        base_lin_vel=np.array([0.15, 0.0, 0.0], dtype=np.float32),
+        cmd_lin_vel=np.array([0.25, 0.0, 0.0], dtype=np.float32),
+        base_ang_vel=np.zeros(3, dtype=np.float32),
+        cmd_ang_vel=0.0,
+        proj_gravity=np.array([0.0, 0.0, -1.0], dtype=np.float32),
+        joint_torques=np.zeros(8, dtype=np.float32),
+        joint_vel=np.zeros(8, dtype=np.float32),
+        foot_contact=np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+        foot_vel_xy=np.array([[0.20, 0.0], [0.0, 0.0]], dtype=np.float32),
+        foot_contact_forces=np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 12.0]], dtype=np.float32),
+        double_support_time=0.30,
+    )
+    lifts = []
+    for h in (0.004, 0.006, 0.008, 0.012, 0.022):
+        fz = np.array([h, 0.0], dtype=np.float32)
+        scalar = compute_rewards(**common, foot_z=fz)
+        batch_args = {
+            k: np.stack([v, v]) if isinstance(v, np.ndarray) else np.array([v, v], dtype=np.float32)
+            for k, v in common.items()
+        }
+        batch = compute_rewards(**batch_args, foot_z=np.stack([fz, fz]))
+        np.testing.assert_allclose(batch["foot_lift_reward"], scalar["foot_lift_reward"], atol=1e-6)
+        lifts.append(scalar["foot_lift_reward"])
+
+    assert lifts[0] == pytest.approx(0.0, abs=1e-6)
+    assert lifts[0] < lifts[1] < lifts[2] < lifts[3] < lifts[4]
+
+    cfg = MicroDuck8DoFConfig()
+    hp = max(cfg.JOINT_LIMITS["left_hip_pitch"][0], cfg.NOMINAL_JOINT_POS["left_hip_pitch"] - cfg.RESIDUAL_ACTION_SCALE["left_hip_pitch"])
+    kp = min(cfg.JOINT_LIMITS["left_knee_pitch"][1], cfg.NOMINAL_JOINT_POS["left_knee_pitch"] + cfg.RESIDUAL_ACTION_SCALE["left_knee_pitch"])
+    # Match equal opposite angles (flat sole: hp + kp == 0)
+    flex = min(-hp, kp)
+    hp_flat, kp_flat = -flex, flex
+    runner = ParallelSimRunner(model_path=MODEL_PATH, num_envs=1, terrain_mode="flat", decimation=1)
+    try:
+        d = runner.datas[0]
+        mujoco.mj_resetData(runner.model, d)
+        d.qpos[0:3] = [0.0, 0.0, 0.202]
+        d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+        d.qpos[7:15] = cfg.nominal_qpos.copy()
+        d.qpos[7 + 3] = hp_flat
+        d.qpos[7 + 4] = kp_flat
+        mujoco.mj_forward(runner.model, d)
+        sole_clr = float(runner._compute_sole_clearance()[0, 0])
+        assert sole_clr >= 0.020, f"Max upright flat-foot clearance too low: {sole_clr:.4f}m"
+    finally:
+        runner.close()
+
 

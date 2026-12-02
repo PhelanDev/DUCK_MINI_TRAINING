@@ -155,13 +155,13 @@
     <geom name="pillar_back" type="cylinder" size="0.08 0.28" pos="-0.90 0.0 0.28" material="arena_pillar_mat" contype="1" conaffinity="1"/>
 
     <!-- Staircase & Landing Platform -->
-    <geom name="stair_step_1" type="box" size="0.06 0.45 0.0075" pos="1.40 0.0 0.0075" material="arena_stair_mat" friction="1.5 0.01 0.0005" contype="1" conaffinity="1" group="3"/>
-    <geom name="stair_step_2" type="box" size="0.06 0.45 0.015" pos="1.52 0.0 0.015" material="arena_stair_mat" friction="1.5 0.01 0.0005" contype="1" conaffinity="1" group="3"/>
-    <geom name="stair_step_3" type="box" size="0.06 0.45 0.0225" pos="1.64 0.0 0.0225" material="arena_stair_mat" friction="1.5 0.01 0.0005" contype="1" conaffinity="1" group="3"/>
-    <geom name="stair_platform" type="box" size="0.16 0.45 0.0225" pos="1.86 0.0 0.0225" material="arena_stair_mat" friction="1.5 0.01 0.0005" contype="1" conaffinity="1" group="3"/>
-    <geom name="stair_dn_1" type="box" size="0.06 0.45 0.015" pos="2.08 0.0 0.015" material="arena_stair_mat" friction="1.5 0.01 0.0005" contype="1" conaffinity="1" group="3"/>
-    <geom name="stair_dn_2" type="box" size="0.06 0.45 0.0075" pos="2.20 0.0 0.0075" material="arena_stair_mat" friction="1.5 0.01 0.0005" contype="1" conaffinity="1" group="3"/>
-    <geom name="floor_exit" type="box" size="0.40 0.45 0.005" pos="2.66 0.0 0.005" material="arena_exit_mat" friction="1.5 0.01 0.0005" contype="1" conaffinity="1" group="3"/>
+    <geom name="stair_step_1" type="box" size="0.11 0.45 0.0075" pos="1.51 0.0 0.0075" material="arena_stair_mat" friction="1.5 0.01 0.0005" contype="1" conaffinity="1" group="3"/>
+    <geom name="stair_step_2" type="box" size="0.11 0.45 0.015" pos="1.73 0.0 0.015" material="arena_stair_mat" friction="1.5 0.01 0.0005" contype="1" conaffinity="1" group="3"/>
+    <geom name="stair_step_3" type="box" size="0.11 0.45 0.0225" pos="1.95 0.0 0.0225" material="arena_stair_mat" friction="1.5 0.01 0.0005" contype="1" conaffinity="1" group="3"/>
+    <geom name="stair_platform" type="box" size="0.18 0.45 0.0225" pos="2.24 0.0 0.0225" material="arena_stair_mat" friction="1.5 0.01 0.0005" contype="1" conaffinity="1" group="3"/>
+    <geom name="stair_dn_1" type="box" size="0.11 0.45 0.015" pos="2.53 0.0 0.015" material="arena_stair_mat" friction="1.5 0.01 0.0005" contype="1" conaffinity="1" group="3"/>
+    <geom name="stair_dn_2" type="box" size="0.11 0.45 0.0075" pos="2.75 0.0 0.0075" material="arena_stair_mat" friction="1.5 0.01 0.0005" contype="1" conaffinity="1" group="3"/>
+    <geom name="floor_exit" type="box" size="0.40 0.45 0.005" pos="3.26 0.0 0.005" material="arena_exit_mat" friction="1.5 0.01 0.0005" contype="1" conaffinity="1" group="3"/>
 
     <!-- Main Torso Body -->
     <body name="trunk_base" pos="0 0 0.202" childclass="cyberduck_v2">

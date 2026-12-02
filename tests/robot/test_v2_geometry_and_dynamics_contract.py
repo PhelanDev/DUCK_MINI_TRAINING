@@ -91,9 +91,9 @@ def test_v2_cad_synced_geometry_fdm_mass_and_mg996r_torque_headroom():
             assert float(np.max(np.abs(runner.datas[0].ctrl))) <= 0.85
         assert runner.datas[0].qpos[2] > 0.16
 
-        # 2. Single-leg weight-shifted stance hold (slew smoothly into left-foot load, then hold statically)
+        # 2. Single-leg weight-shifted stance hold (slew smoothly into left-foot load, then hold flat-sole lift)
         runner.reset_env(0)
-        stance_act = np.array([[0.0, 0.0, 0.30, 0.0, 0.0, 0.30, -0.45, 0.62]], dtype=np.float32)
+        stance_act = np.array([[0.0, 0.0, 0.30, 0.0, 0.0, 0.30, -0.40, 0.40]], dtype=np.float32)
         for step_idx in range(1, 41):
             runner.step((step_idx / 40.0) * stance_act)
         for _ in range(50):

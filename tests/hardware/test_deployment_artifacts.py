@@ -1949,7 +1949,7 @@ struct {{ float vx={cmd[0]}f, vy=0.0f, wz=0.0f; }} g_cmd_pkt;
 const float JOINT_MIN_LIMITS[8] = {{-1.57f,-0.52f,-0.44f,-0.87f,0.00f,-0.44f,-0.87f,0.00f}};
 const float JOINT_MAX_LIMITS[8] = {{ 1.57f, 0.78f, 0.44f, 0.87f,1.48f, 0.44f, 0.87f,1.48f}};
 const float JOINT_NOMINAL_POS[8] = {{0.00f,0.00f,0.00f,-0.15f,0.15f,0.00f,-0.15f,0.15f}};
-const float JOINT_ACTION_SCALE[8] = {{0.15f,0.15f,0.38f,0.55f,0.65f,0.38f,0.55f,0.65f}};
+const float JOINT_ACTION_SCALE[8] = {{0.15f,0.15f,0.38f,0.72f,0.72f,0.38f,0.72f,0.72f}};
 float g_current_joint_pos[8]={{0}}, g_last_joint_pos[8]={{0}}, g_last_raw_actions[8]={{0}};
 static uint32_t g_episode_steps = 0;
 void read_mpu6050(float* g, float* p) {{ g[0]=g[1]=g[2]=0; p[0]=p[1]=0; p[2]=-1; }}

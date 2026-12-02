@@ -496,8 +496,10 @@ def evaluate_deterministic_rollout(
                     end_x = float(info["terminal_distances_x"][0])
                     break
                 end_x = float(runner.datas[0].qpos[0])
-                runner.commands[0] = [0.0 if stand_still else command, 0.0, 0.0]
-                obs_raw[0] = runner._extract_obs(0)
+                nav_active = callable(getattr(runner, "_nav_active", None)) and bool(runner._nav_active())
+                if stand_still or not nav_active:
+                    runner.commands[0] = [0.0 if stand_still else command, 0.0, 0.0]
+                    obs_raw[0] = runner._extract_obs(0)
             distances.append(end_x - start_x)
             episode_rewards.append(total_reward / steps_run)
         return float(np.mean(distances)), float(np.mean(episode_rewards))
@@ -1404,16 +1406,6 @@ def train_ppo(
                     max_lateral_drift_y=max_lat_drift,
                     mean_swing_clearance=mean_swing_clr,
                 )
-                if new_stage != current_stage:
-                    if new_stage > rollout_stage:
-                        current_lr = min(current_lr, float(learning_rate))
-                        for pg in optimizer.param_groups:
-                            pg["lr"] = current_lr
-                        metrics["learning_rate"] = current_lr
-                    current_stage = new_stage
-                    runner.set_stage(current_stage)
-                    if verbose:
-                        print(f"[Curriculum] Advanced to Stair Stage {current_stage}: {STAIR_STAGES[current_stage].description}")
             else:
                 new_stage, hold_count = next_stage(
                     stage=current_stage,
@@ -1428,15 +1420,25 @@ def train_ppo(
                     max_lateral_drift_y=max_lat_drift,
                     mean_swing_clearance=mean_swing_clr,
                 )
-                if new_stage != current_stage:
-                    if new_stage > rollout_stage:
-                        current_lr = min(current_lr, float(learning_rate))
-                        for pg in optimizer.param_groups:
-                            pg["lr"] = current_lr
-                        metrics["learning_rate"] = current_lr
-                    current_stage = new_stage
-                    runner.set_stage(current_stage)
-                    if verbose:
+            if new_stage != current_stage:
+                if new_stage > rollout_stage:
+                    target_stage_lr = min(float(learning_rate), max(current_lr, 0.5 * float(learning_rate)))
+                    current_lr = min(max_lr, max(min_lr, target_stage_lr))
+                    for pg in optimizer.param_groups:
+                        pg["lr"] = current_lr
+                    metrics["learning_rate"] = current_lr
+                    stage_log_std_floor = min(model.max_log_std, max(model.min_log_std, math.log(0.22)))
+                    with torch.no_grad():
+                        model.log_std.data.clamp_(min=stage_log_std_floor, max=model.max_log_std)
+                        metrics["action_std_mean"] = float(
+                            torch.exp(torch.clamp(model.log_std, model.min_log_std, model.max_log_std)).mean().item()
+                        )
+                current_stage = new_stage
+                runner.set_stage(current_stage)
+                if verbose:
+                    if terrain_mode == "stairs":
+                        print(f"[Curriculum] Advanced to Stair Stage {current_stage}: {STAIR_STAGES[current_stage].description}")
+                    else:
                         print(f"[Curriculum] Advanced to Stage {current_stage}: {STAGES[current_stage].description}")
 
             # Evaluate stationary standing curriculum progression
