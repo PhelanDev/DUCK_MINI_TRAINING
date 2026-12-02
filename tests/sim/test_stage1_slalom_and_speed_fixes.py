@@ -209,7 +209,7 @@ def test_cyberduck_foot_clearance_target_matches_8cm_leg():
     cfg = MicroDuck8DoFConfig()
     assert "target_foot_height" in cfg.REWARD_WEIGHTS
     assert cfg.REWARD_WEIGHTS["target_foot_height"] == pytest.approx(0.022)
-    assert cfg.REWARD_WEIGHTS["foot_clearance"] == pytest.approx(250.0)
+    assert cfg.REWARD_WEIGHTS["foot_clearance"] == pytest.approx(100.0)
 
     base_inputs = {
         "base_lin_vel": np.array([0.20, 0.0, 0.0], dtype=np.float32),

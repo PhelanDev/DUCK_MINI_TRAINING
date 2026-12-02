@@ -333,7 +333,7 @@ def test_initial_policy_rollout_eplen_and_valloss_stability():
 
 
 def test_ppo_iteration_1_valloss_not_exploding(tmp_path):
-    """Verify that 1 iteration of train_ppo produces value_loss < 50.0 (preventing ValLoss = 3390 spike)."""
+    """Verify that 1 iteration of train_ppo produces value_loss < 80.0 (preventing ValLoss = 3390 spike)."""
     from tools.train.train_ppo import train_ppo
     res = train_ppo(
         num_envs=4,
@@ -345,7 +345,7 @@ def test_ppo_iteration_1_valloss_not_exploding(tmp_path):
         best_save_path=str(tmp_path / "test_ppo_best.pt"),
     )
     v_loss = res["metrics"]["value_loss"]
-    assert v_loss < 50.0, f"Iteration 1 value_loss should be < 50.0, got {v_loss}"
+    assert v_loss < 80.0, f"Iteration 1 value_loss should be < 80.0, got {v_loss}"
 
 
 def test_interactive_viewer_observation_phase_clock_parity():

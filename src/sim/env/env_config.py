@@ -184,7 +184,7 @@ class MicroDuck8DoFConfig:
             "tracking_ang_vel": 0.5,
             "upright": 1.5,
             "orientation_penalty": -2.0,
-            "ang_vel_xy_penalty": -0.15,
+            "ang_vel_xy_penalty": -0.05,
             "head_pos_penalty": -1.0,
             "torque_penalty": -0.001,
             "joint_vel_penalty": -0.004,
@@ -197,9 +197,9 @@ class MicroDuck8DoFConfig:
             "obstacle_avoidance": 0.2,
             "corridor_clearance": 0.4,
             "sigma_obs": 0.3,
-            "foot_clearance": 250.0,
+            "foot_clearance": 100.0,
             "target_foot_height": 0.022,
-            "foot_lift_reward": 1.4,
+            "foot_lift_reward": 2.5,
             "stumble": 1.5,
             "w_centering": 1.5,
             "stair_ascent": 1.5,
@@ -1071,7 +1071,9 @@ def compute_rewards(
         z_lift = np.asarray(foot_z, dtype=np.float32)
         fz_abs = np.abs(np.asarray(foot_contact_forces, dtype=np.float32)[..., 2])
         is_swing_lift = (fz_abs < 1.0).astype(np.float32)
-        lift_prog = np.clip((z_lift - 0.004) / max(float(target_h) - 0.004, 1e-4), 0.0, 1.0)
+        lift_prog = np.sqrt(
+            np.clip((z_lift - 0.0005) / max(float(target_h) - 0.0005, 1e-4), 0.0, 1.0)
+        )
         raw_lift = np.sum(lift_prog * is_swing_lift, axis=-1)
         if is_batch:
             lift_gate = (active_walk & (vel_x > 0.02)).astype(np.float32)
@@ -1341,11 +1343,11 @@ def compute_rewards(
             w_gait_imitation = float(weights.get("gait_imitation", 0.6))
             if is_batch:
                 r_gait_imitation = (
-                    w_gait_imitation * imitation_score * fwd_gate * mode_gate * dwell_gate * contact_gate
+                    w_gait_imitation * imitation_score * fwd_gate * mode_gate * contact_gate
                 ).astype(np.float32)
             else:
                 r_gait_imitation = float(
-                    w_gait_imitation * float(imitation_score) * fwd_gate * mode_gate * dwell_gate * contact_gate
+                    w_gait_imitation * float(imitation_score) * fwd_gate * mode_gate * contact_gate
                 )
         else:
             r_gait_imitation = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
@@ -1371,7 +1373,7 @@ def compute_rewards(
         "foot_contact": forward_gate * weights.get("foot_contact", 1.0) * r_foot_contact,
         "emotion_tracking": forward_gate * weights.get("emotion_tracking", 0.5) * r_emotion,
         "orientation_penalty": weights.get("orientation_penalty", -2.0) * r_orientation_penalty,
-        "ang_vel_xy_penalty": weights.get("ang_vel_xy_penalty", -0.15) * r_ang_vel_xy,
+        "ang_vel_xy_penalty": weights.get("ang_vel_xy_penalty", -0.05) * r_ang_vel_xy,
         "head_pos_penalty": weights.get("head_pos_penalty", -1.0) * r_head_pos_penalty,
         "torque_penalty": weights.get("torque_penalty", -0.001) * r_torque_penalty,
         "joint_vel_penalty": weights.get("joint_vel_penalty", -0.004) * r_joint_vel_penalty,
@@ -1381,8 +1383,8 @@ def compute_rewards(
         "foot_slip_penalty": weights.get("foot_slip_penalty", -2.5) * r_foot_slip,
         "obstacle_avoidance": weights.get("obstacle_avoidance", 0.2) * r_obstacle,
         "corridor_clearance": weights.get("corridor_clearance", 0.4) * r_corridor_clearance,
-        "foot_clearance": weights.get("foot_clearance", 250.0) * r_clearance,
-        "foot_lift_reward": weights.get("foot_lift_reward", 1.4) * r_foot_lift,
+        "foot_clearance": weights.get("foot_clearance", 100.0) * r_clearance,
+        "foot_lift_reward": weights.get("foot_lift_reward", 2.5) * r_foot_lift,
         "stumble": weights.get("stumble", 1.5) * r_stumble,
         "w_centering": weights.get("w_centering", 1.5) * r_centering if terrain_mode == "stairs" else zero_val,
         "stair_ascent": weights.get("stair_ascent", 0.0) * r_stair_ascent,

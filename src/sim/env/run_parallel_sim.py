@@ -176,7 +176,7 @@ def update_gait_hysteresis_state(
     swing_clear_time: np.ndarray,
     swing_clear_steps: np.ndarray,
     dt: float,
-    clearance_thresh: float = 0.008,
+    clearance_thresh: float = 0.005,
     min_swing_time: float = 0.04,
     min_swing_steps: int = 2,
 ) -> np.ndarray:

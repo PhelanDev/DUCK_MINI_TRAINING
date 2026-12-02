@@ -136,9 +136,9 @@ def test_mg996r_sole_clearance_and_reference_gait_contract():
 
     cfg = MicroDuck8DoFConfig()
     assert cfg.REWARD_WEIGHTS["target_foot_height"] == pytest.approx(0.022)
-    assert cfg.REWARD_WEIGHTS["foot_clearance"] == pytest.approx(250.0)
-    assert cfg.REWARD_WEIGHTS["foot_lift_reward"] == pytest.approx(1.4)
-    assert cfg.REWARD_WEIGHTS["ang_vel_xy_penalty"] == pytest.approx(-0.15)
+    assert cfg.REWARD_WEIGHTS["foot_clearance"] == pytest.approx(100.0)
+    assert cfg.REWARD_WEIGHTS["foot_lift_reward"] == pytest.approx(2.5)
+    assert cfg.REWARD_WEIGHTS["ang_vel_xy_penalty"] == pytest.approx(-0.05)
     assert cfg.REWARD_WEIGHTS["joint_vel_penalty"] == pytest.approx(-0.004)
     assert cfg.REWARD_WEIGHTS["fall_penalty"] == pytest.approx(-15.0)
     assert cfg.RESIDUAL_ACTION_SCALE["left_hip_roll"] == pytest.approx(0.38)
@@ -184,7 +184,7 @@ def test_mg996r_sole_clearance_and_reference_gait_contract():
         runner._compute_sole_clearance = lambda: np.array([[0.022, 0.0]], dtype=np.float32)
         _, _, _, infos = runner.step(np.zeros((1, 8), dtype=np.float32))
         assert infos[0]["reward_components"]["foot_clearance"] == pytest.approx(0.0, abs=1e-6)
-        assert infos[0]["reward_components"]["foot_lift_reward"] == pytest.approx(1.4, abs=0.05)
+        assert infos[0]["reward_components"]["foot_lift_reward"] == pytest.approx(2.5, abs=0.05)
     finally:
         runner.close()
 
@@ -254,7 +254,7 @@ def test_ang_vel_xy_damping_and_tilted_lift_gating():
         return_components=True,
     )
     assert terms_calm["ang_vel_xy_penalty"] == pytest.approx(0.0)
-    assert terms_wobbly["ang_vel_xy_penalty"] == pytest.approx(-0.30, abs=1e-4)
+    assert terms_wobbly["ang_vel_xy_penalty"] == pytest.approx(-0.10, abs=1e-4)
     assert tilted_wobbly["foot_lift_reward"] < 0.70 * upright_calm["foot_lift_reward"]
 
 
@@ -262,9 +262,10 @@ def test_foot_lift_reward_monotonic_during_dwell_and_upright_kinematic_reach():
     """Smooth lift gradient works even during dwell and upright pose reaches >= 20mm sole clearance."""
     import mujoco
     from robot.robot_spec import MODEL_PATH
-    from sim.env.env_config import MicroDuck8DoFConfig
+    from sim.env.env_config import MicroDuck8DoFConfig, compute_reference_gait_targets
     from sim.env.run_parallel_sim import ParallelSimRunner
 
+    q_ref = compute_reference_gait_targets(0.8, 0.6)
     common = dict(
         base_lin_vel=np.array([0.15, 0.0, 0.0], dtype=np.float32),
         cmd_lin_vel=np.array([0.25, 0.0, 0.0], dtype=np.float32),
@@ -277,20 +278,31 @@ def test_foot_lift_reward_monotonic_during_dwell_and_upright_kinematic_reach():
         foot_vel_xy=np.array([[0.20, 0.0], [0.0, 0.0]], dtype=np.float32),
         foot_contact_forces=np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 12.0]], dtype=np.float32),
         double_support_time=0.30,
+        clock_sin=0.8,
+        clock_cos=0.6,
+        joint_pos=q_ref,
     )
     lifts = []
-    for h in (0.004, 0.006, 0.008, 0.012, 0.022):
+    weighted_lifts = []
+    for h in (0.0005, 0.002, 0.004, 0.008, 0.022):
         fz = np.array([h, 0.0], dtype=np.float32)
-        scalar = compute_rewards(**common, foot_z=fz)
+        scalar, s_terms = compute_rewards(**common, foot_z=fz, return_components=True)
         batch_args = {
             k: np.stack([v, v]) if isinstance(v, np.ndarray) else np.array([v, v], dtype=np.float32)
             for k, v in common.items()
         }
         batch = compute_rewards(**batch_args, foot_z=np.stack([fz, fz]))
         np.testing.assert_allclose(batch["foot_lift_reward"], scalar["foot_lift_reward"], atol=1e-6)
+        np.testing.assert_allclose(batch["gait_imitation"], scalar["gait_imitation"], atol=1e-6)
+        assert scalar["gait_imitation"] > 0.9, "gait_imitation must guide leg phase even during dwell"
         lifts.append(scalar["foot_lift_reward"])
+        weighted_lifts.append(s_terms["foot_lift_reward"])
+
+    still = compute_rewards(**{**common, "base_lin_vel": np.zeros(3, dtype=np.float32)}, foot_z=np.array([0.004, 0.0], dtype=np.float32))
+    assert still["gait_imitation"] == pytest.approx(0.0, abs=1e-6)
 
     assert lifts[0] == pytest.approx(0.0, abs=1e-6)
+    assert weighted_lifts[1] > 0.5, f"Weighted concave lift reward at 2mm should be > 0.5, got {weighted_lifts[1]}"
     assert lifts[0] < lifts[1] < lifts[2] < lifts[3] < lifts[4]
 
     cfg = MicroDuck8DoFConfig()

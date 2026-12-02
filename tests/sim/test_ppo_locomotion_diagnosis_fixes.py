@@ -74,6 +74,24 @@ def test_gait_hysteresis_rejects_chatter_and_tracks_same_foot(dt, steps):
     assert not any(np.any(v) for v in state.values())
 
 
+def test_gait_hysteresis_5mm_clearance_boundary():
+    from sim.env.run_parallel_sim import update_gait_hysteresis_state
+
+    def run_two_ticks(clr):
+        state = dict(standstill_time=np.zeros(1), progress_streak=np.zeros(1, dtype=int),
+                     double_support_time=np.array([0.25]), swing_clear_time=np.zeros((1, 2)),
+                     swing_clear_steps=np.zeros((1, 2), dtype=int))
+        for _ in range(2):
+            sv = update_gait_hysteresis_state(np.array([True]), np.array([0.15]), np.array([0.003]),
+                np.array([[False, True]]), np.array([[clr, 0.0]]), **state, dt=0.02)
+        return sv, state['double_support_time'][0]
+
+    sv_below, dst_below = run_two_ticks(0.0049)
+    assert not sv_below.any() and dst_below == pytest.approx(0.25)
+    sv_exact, dst_exact = run_two_ticks(0.005)
+    assert sv_exact[0, 0] and dst_exact == 0.0
+
+
 def test_sole_clearance_geometry_and_reset_isolation():
     from sim.env.run_parallel_sim import ParallelSimRunner
 
