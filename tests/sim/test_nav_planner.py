@@ -341,8 +341,8 @@ def test_curriculum_stage3_nav_planner_uses_expected_safe_distance():
 
     runner = ParallelSimRunner(stage=3, terrain_mode="curriculum", num_envs=1, num_threads=1)
     try:
-        assert runner.nav_planner.cfg.safe_dist == pytest.approx(0.55)
-        assert runner.nav_planner.cfg.robot_radius == pytest.approx(0.16)
+        assert runner.nav_planner.cfg.safe_dist == pytest.approx(0.45)
+        assert runner.nav_planner.cfg.robot_radius == pytest.approx(0.14)
     finally:
         runner.close()
 
@@ -443,5 +443,55 @@ def test_stage3_curriculum_lookahead_recenters_but_flat_keeps_goal_bearing():
     flat_cmd = command_at_position("flat")
     expected_bearing = np.arctan2(-0.45, 4.5 - 1.25)
     assert flat_cmd[2] == pytest.approx(np.clip(expected_bearing * 1.5, -0.55, 0.55))
+
+
+def test_stage3_stair_edge_guard_brakes_and_turns_inward_before_cliff():
+    import mujoco
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(
+        stage=3, terrain_mode="curriculum", randomize_pillars=False, nav_goal_xy=(4.5, 0.0),
+        num_envs=1, num_threads=1,
+    )
+    try:
+        runner.reset()
+        d = runner.datas[0]
+        clear = np.full(5, 2.0, dtype=np.float32)
+
+        d.qpos[0:3] = [1.55, 0.44, 0.202]
+        d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+        mujoco.mj_forward(runner.model, d)
+        runner.update_nav_commands([0], lidar_obs=clear)
+        assert runner.commands[0, 0] == pytest.approx(0.0)
+        assert runner.commands[0, 2] < -0.45
+
+        inward_yaw = -0.50
+        d.qpos[3:7] = [np.cos(inward_yaw / 2.0), 0.0, 0.0, np.sin(inward_yaw / 2.0)]
+        mujoco.mj_forward(runner.model, d)
+        runner.update_nav_commands([0], lidar_obs=clear)
+        assert runner.commands[0, 0] > 0.0
+        assert runner.commands[0, 2] < 0.0
+    finally:
+        runner.close()
+
+
+def test_stage3_corridor_guard_prevents_outward_turn_near_edge():
+    import mujoco
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(
+        stage=3, terrain_mode="curriculum", randomize_pillars=False, nav_goal_xy=(4.5, 0.0),
+        num_envs=1, num_threads=1,
+    )
+    try:
+        runner.reset()
+        d = runner.datas[0]
+        d.qpos[0:3] = [0.90, 0.35, 0.202]
+        d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+        mujoco.mj_forward(runner.model, d)
+        runner.update_nav_commands([0], lidar_obs=np.array([0.30, 0.30, 0.30, 2.0, 2.0], dtype=np.float32))
+        assert runner.commands[0, 2] <= 0.0
+    finally:
+        runner.close()
 
 

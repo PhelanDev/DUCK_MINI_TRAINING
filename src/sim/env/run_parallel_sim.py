@@ -535,7 +535,7 @@ class ParallelSimRunner:
                 nav_planner_cfg
                 if nav_planner_cfg is not None
                 else (
-                    NavPlannerConfig(safe_dist=0.55, max_vx=0.25, max_wz=0.55, robot_radius=0.16)
+                    NavPlannerConfig(safe_dist=0.45, max_vx=0.25, max_wz=0.55, robot_radius=0.14)
                     if self.terrain_mode == "curriculum"
                     else None
                 )
@@ -789,9 +789,10 @@ class ParallelSimRunner:
             else:
                 raw_ray = self._get_lidar_ranges(env_idx)
 
+            lookahead = 0.55 if abs(float(pos_xy[1])) > 0.22 else 0.85
             eff_goal_xy = (
                 np.array(
-                    [min(float(goal_xy[0]), float(pos_xy[0]) + 0.85), float(goal_xy[1])],
+                    [min(float(goal_xy[0]), float(pos_xy[0]) + lookahead), float(goal_xy[1])],
                     dtype=np.float32,
                 )
                 if self.terrain_mode == "curriculum" and float(goal_xy[0]) > float(pos_xy[0])
@@ -803,6 +804,37 @@ class ParallelSimRunner:
                 goal_xy=eff_goal_xy,
                 lidar_ranges=raw_ray,
             )
+            if self.terrain_mode == "curriculum" and self._has_active_stairs():
+                pos_x, pos_y = float(pos_xy[0]), float(pos_xy[1])
+                vx, vy, wz = float(cmd[0]), float(cmd[1]), float(cmd[2])
+                max_wz = float(self.nav_planner.cfg.max_wz)
+
+                if 0.35 <= pos_x <= self.stair_max_x:
+                    if pos_y > 0.26 and wz > 0.0:
+                        wz = -0.35
+                    elif pos_y < -0.26 and wz < 0.0:
+                        wz = 0.35
+                    if pos_y > 0.15 and yaw > 0.55 and wz > 0.0:
+                        wz = -0.45
+                    elif pos_y < -0.15 and yaw < -0.55 and wz < 0.0:
+                        wz = 0.45
+
+                safe_lane_y = float(self.stair_half_w) - 0.13
+                if (self.stair_min_x - 0.65) <= pos_x <= self.stair_max_x and abs(pos_y) > safe_lane_y:
+                    dx_entry = max(0.20, (self.stair_min_x + 0.15) - pos_x) if pos_x < self.stair_min_x else 0.45
+                    target_yaw = math.atan2(-pos_y, dx_entry)
+                    yaw_err = float(math.atan2(math.sin(target_yaw - yaw), math.cos(target_yaw - yaw)))
+                    wz = float(np.clip(yaw_err * 2.0, -max_wz, max_wz))
+                    inward = -math.copysign(1.0, pos_y) * math.sin(yaw)
+                    if pos_x >= self.stair_min_x - 0.25 and abs(pos_y) > (float(self.stair_half_w) - 0.06):
+                        if inward < 0.25:
+                            vx = 0.0
+                        else:
+                            vx = min(vx, 0.16)
+                    elif abs(yaw_err) > 0.45:
+                        vx = min(vx, 0.12)
+
+                cmd = np.array([vx, vy, wz], dtype=np.float32)
             self.commands[env_idx, :3] = cmd
 
     def _has_active_obstacles(self) -> bool:
@@ -1620,6 +1652,7 @@ class ParallelSimRunner:
 
         # Vectorized reward computation across all environments
         straight_cmd = (np.abs(step_commands[:, 2]) < 0.05) | self.ep_guided_straight
+        curriculum_stairs = (self.terrain_mode == "curriculum") and self._has_active_stairs()
         reward_dict, weighted_terms = compute_rewards(
             base_lin_vel=base_lin_vel_body,
             cmd_lin_vel=cmd_lin_vel,
@@ -1665,6 +1698,8 @@ class ParallelSimRunner:
             action_over_limit_threshold=self.action_over_limit_threshold,
             stair_start_x=(float(self.stair_min_x) - 0.05 if self._has_active_stairs() else 1.35),
             head_scan_active=nav_scan_active,
+            stair_corridor_half_w=(float(self.stair_half_w) if curriculum_stairs else None),
+            curriculum_stairs_active=curriculum_stairs,
         )
         rewards = reward_dict["total_reward"]
         self.last_joint_vel[:] = joint_vel

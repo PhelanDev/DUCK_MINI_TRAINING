@@ -120,6 +120,26 @@ def test_randomize_pillars_stage3_preserves_center_side_clearance():
             assert py_r < py_c
 
 
+def test_stage3_pillar_l3_preserves_central_stair_gate():
+    from sim.env.terrain_curriculum import apply_stage
+
+    model = mujoco.MjModel.from_xml_path(str(XML_V2))
+    apply_stage(model, stage=3)
+    s1_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "stair_step_1")
+    left_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "pillar_l3_left")
+    right_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "pillar_l3_right")
+    assert float(model.geom_pos[s1_id, 0] - model.geom_size[s1_id, 0]) == pytest.approx(1.70, abs=1e-4)
+    assert float(model.geom_pos[left_id, 1]) >= 0.36 - 1e-6
+    assert float(model.geom_pos[right_id, 1]) <= -0.36 + 1e-6
+
+    for seed in range(50):
+        randomize_pillars(model, stage=3, rng=np.random.default_rng(seed), density_rho=0.90, jitter_xy=0.06)
+        if float(model.geom_pos[left_id, 2]) > 0.0:
+            assert float(model.geom_pos[left_id, 1]) >= 0.36 - 1e-6
+        if float(model.geom_pos[right_id, 2]) > 0.0:
+            assert float(model.geom_pos[right_id, 1]) <= -0.36 + 1e-6
+
+
 def test_randomize_pillars_stage0_or_density0_noop():
     """Verify Stage 0 (0 pillars) returns empty and density_rho <= 0 preserves all Stage 2 pillars."""
     model = mujoco.MjModel.from_xml_path(str(XML_V2))

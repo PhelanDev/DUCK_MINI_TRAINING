@@ -353,3 +353,81 @@ def test_head_tof_filter_ignores_stage3_stairs_when_pitched_forward():
         assert runner.get_head_tof_range(0) < 1.0
     finally:
         runner.close()
+
+
+def test_curriculum_stair_corridor_centering_and_speed_match_rewards():
+    cfg = MicroDuck8DoFConfig()
+    base = dict(
+        base_lin_vel=np.array([0.20, 0.0, 0.0], dtype=np.float32),
+        cmd_lin_vel=np.array([0.20, 0.0, 0.0], dtype=np.float32),
+        base_ang_vel=np.zeros(3, dtype=np.float32),
+        cmd_ang_vel=0.0,
+        proj_gravity=np.array([0.0, 0.0, -1.0], dtype=np.float32),
+        joint_torques=np.zeros(8, dtype=np.float32),
+        joint_vel=np.zeros(8, dtype=np.float32),
+        foot_contact=np.array([1.0, 0.0, 0.0, 1.0], dtype=np.float32),
+        weights=cfg.REWARD_WEIGHTS,
+        root_x=1.50,
+        root_y=0.45,
+        root_z=0.202,
+        terrain_mode="curriculum",
+        delta_root_x=0.004,
+        stair_start_x=1.65,
+        return_components=True,
+    )
+
+    r_def, wt_def = compute_rewards(**base)
+    assert wt_def["w_centering"] == pytest.approx(0.0)
+    assert wt_def["stair_speed_match"] == pytest.approx(0.0)
+
+    _, wt_edge = compute_rewards(**base, stair_corridor_half_w=0.45)
+    assert wt_edge["w_centering"] < -0.5
+
+    r_safe, wt_safe = compute_rewards(
+        **{**base, "root_y": 0.25}, stair_corridor_half_w=0.45, curriculum_stairs_active=True
+    )
+    assert wt_safe["w_centering"] == pytest.approx(0.0)
+
+    r_slow, wt_slow = compute_rewards(
+        **{
+            **base,
+            "base_lin_vel": np.array([0.10, 0.0, 0.0], dtype=np.float32),
+            "root_y": 0.25,
+            "delta_root_x": 0.002,
+        },
+        stair_corridor_half_w=0.45,
+        curriculum_stairs_active=True,
+    )
+    assert r_safe["total_reward"] > r_slow["total_reward"] + 1.5
+    assert wt_safe["stair_speed_match"] > wt_slow["stair_speed_match"] + 1.5
+
+    r_on, wt_on = compute_rewards(
+        **{**base, "root_x": 1.75, "root_y": 0.0},
+        stair_corridor_half_w=0.45,
+        curriculum_stairs_active=True,
+    )
+    assert wt_on["stair_speed_match"] > wt_safe["stair_speed_match"] + 0.2
+
+    r_batch, wt_batch = compute_rewards(
+        base_lin_vel=np.array([[0.20, 0.0, 0.0], [0.10, 0.0, 0.0]], dtype=np.float32),
+        cmd_lin_vel=np.array([[0.20, 0.0, 0.0], [0.20, 0.0, 0.0]], dtype=np.float32),
+        base_ang_vel=np.zeros((2, 3), dtype=np.float32),
+        cmd_ang_vel=np.zeros(2, dtype=np.float32),
+        proj_gravity=np.tile(np.array([0.0, 0.0, -1.0], dtype=np.float32), (2, 1)),
+        joint_torques=np.zeros((2, 8), dtype=np.float32),
+        joint_vel=np.zeros((2, 8), dtype=np.float32),
+        foot_contact=np.tile(np.array([1.0, 0.0, 0.0, 1.0], dtype=np.float32), (2, 1)),
+        weights=cfg.REWARD_WEIGHTS,
+        root_x=np.array([1.75, 1.50], dtype=np.float32),
+        root_y=np.array([0.0, 0.45], dtype=np.float32),
+        root_z=np.array([0.202, 0.202], dtype=np.float32),
+        terrain_mode="curriculum",
+        delta_root_x=np.array([0.004, 0.002], dtype=np.float32),
+        stair_start_x=1.65,
+        stair_corridor_half_w=0.45,
+        curriculum_stairs_active=True,
+        return_components=True,
+    )
+    assert float(r_batch["total_reward"][0]) == pytest.approx(r_on["total_reward"], abs=1e-5)
+    assert float(wt_batch["stair_speed_match"][0]) == pytest.approx(wt_on["stair_speed_match"], abs=1e-5)
+    assert float(wt_batch["w_centering"][1]) == pytest.approx(wt_edge["w_centering"], abs=1e-5)

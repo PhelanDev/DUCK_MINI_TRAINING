@@ -109,7 +109,7 @@ STAGES: List[Stage] = [
         pillar_scale=0.86,
         stair_step_h=0.010,
         description="Stage 3 [Map 3]: Full gauntlet (8 slalom pillars -> +10mm/step high stairs)",
-        stair_x_offset=0.20,
+        stair_x_offset=0.30,
         active_pillars=FRONT_SLALOM_PILLARS,
         map_name="map3_gauntlet",
     ),
@@ -146,7 +146,12 @@ def apply_stage(model: mujoco.MjModel, stage: int) -> None:
             continue
         if name in active_set:
             model.geom_pos[gid, 0] = base_pos[0] * cfg.pillar_scale
-            model.geom_pos[gid, 1] = base_pos[1] * cfg.pillar_scale
+            py_val = base_pos[1] * cfg.pillar_scale
+            if stage_idx == 3 and name == "pillar_l3_left":
+                py_val = max(py_val, 0.36)
+            elif stage_idx == 3 and name == "pillar_l3_right":
+                py_val = min(py_val, -0.36)
+            model.geom_pos[gid, 1] = py_val
             model.geom_pos[gid, 2] = base_pos[2]
         else:
             model.geom_pos[gid, 2] = -0.60
@@ -246,6 +251,36 @@ def randomize_pillars(
                         rem_sq = req**2 - py_val**2
                         if rem_sq > 0.0:
                             model.geom_pos[gid, 0] = (1.0 if px_val >= 0 else -1.0) * float(np.sqrt(rem_sq))
+
+    if stage_idx == 3:
+        min_l3_abs_y = 0.36
+        if "pillar_l3_left" in active_set:
+            gid_l = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "pillar_l3_left")
+            r_l = float(model.geom_size[gid_l, 0])
+            py_l = float(model.geom_pos[gid_l, 1])
+            py_l_new = min(corridor_y_lim, max(py_l, min_l3_abs_y))
+            model.geom_pos[gid_l, 1] = py_l_new
+            if py_l_new != py_l:
+                req = min_spawn_dist + r_l
+                px_val = float(model.geom_pos[gid_l, 0])
+                if np.hypot(px_val, py_l_new) < req:
+                    rem_sq = req**2 - py_l_new**2
+                    if rem_sq > 0.0:
+                        model.geom_pos[gid_l, 0] = (1.0 if px_val >= 0 else -1.0) * float(np.sqrt(rem_sq))
+
+        if "pillar_l3_right" in active_set:
+            gid_r = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "pillar_l3_right")
+            r_r = float(model.geom_size[gid_r, 0])
+            py_r = float(model.geom_pos[gid_r, 1])
+            py_r_new = max(-corridor_y_lim, min(py_r, -min_l3_abs_y))
+            model.geom_pos[gid_r, 1] = py_r_new
+            if py_r_new != py_r:
+                req = min_spawn_dist + r_r
+                px_val = float(model.geom_pos[gid_r, 0])
+                if np.hypot(px_val, py_r_new) < req:
+                    rem_sq = req**2 - py_r_new**2
+                    if rem_sq > 0.0:
+                        model.geom_pos[gid_r, 0] = (1.0 if px_val >= 0 else -1.0) * float(np.sqrt(rem_sq))
 
     if "pillar_l2_center" in active_set:
         gid_c = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "pillar_l2_center")

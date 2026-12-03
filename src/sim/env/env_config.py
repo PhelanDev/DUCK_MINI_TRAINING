@@ -719,6 +719,8 @@ def compute_rewards(
     stair_start_x: float = 1.35,
     head_scan_active: bool = False,
     enforce_straight_heading: Optional[Union[bool, np.ndarray]] = None,
+    stair_corridor_half_w: Optional[float] = None,
+    curriculum_stairs_active: bool = False,
 ) -> Union[
     Dict[str, Union[float, np.ndarray]],
     Tuple[Dict[str, Union[float, np.ndarray]], Dict[str, Union[float, np.ndarray]]],
@@ -1111,6 +1113,40 @@ def compute_rewards(
     if terrain_mode == "stairs" and root_y is not None:
         y_pos = np.asarray(root_y, dtype=np.float32)
         r_centering = -2.0 * np.abs(y_pos) - 1.0 * np.abs(base_lin[..., 1])
+    elif stair_corridor_half_w is not None and root_y is not None and root_x is not None:
+        safe_y = max(0.0, float(stair_corridor_half_w) - 0.13)
+        y_pos = np.asarray(root_y, dtype=np.float32)
+        rx_c = np.asarray(root_x, dtype=np.float32)
+        in_approach = (rx_c >= float(stair_start_x) - 0.60).astype(np.float32)
+        excess_y = np.maximum(np.float32(0.0), np.abs(y_pos) - np.float32(safe_y))
+        if is_batch:
+            r_centering = (-np.float32(3.0) * excess_y * in_approach).astype(np.float32)
+        else:
+            r_centering = float(-np.float32(3.0) * np.float32(excess_y) * np.float32(in_approach))
+
+    if curriculum_stairs_active:
+        if is_batch:
+            speed_gate = (active_walk & (vel_x > 0.05)).astype(np.float32)
+            speed_match = np.float32(2.0) * np.exp(-np.square(vel_x - cmd_x) / np.float32(0.005)) * speed_gate
+            if root_x is not None:
+                rx_s = np.asarray(root_x, dtype=np.float32)
+                on_stair_mask = (rx_s >= np.float32(stair_start_x)).astype(np.float32)
+                stair_prog = np.float32(80.0) * np.maximum(np.float32(0.0), dx) * on_stair_mask * speed_gate
+            else:
+                stair_prog = np.zeros(base_lin.shape[0], dtype=np.float32)
+            r_stair_speed_match = (speed_match + stair_prog).astype(np.float32)
+        else:
+            speed_gate = np.float32(1.0) if (active_walk and float(vel_x) > 0.05) else np.float32(0.0)
+            speed_match = np.float32(2.0) * np.exp(-np.square(np.float32(vel_x) - np.float32(cmd_x)) / np.float32(0.005)) * speed_gate
+            if root_x is not None:
+                rx_s = np.asarray(root_x, dtype=np.float32)
+                on_stair_mask = np.float32(1.0) if float(rx_s) >= float(stair_start_x) else np.float32(0.0)
+                stair_prog = np.float32(80.0) * max(np.float32(0.0), np.float32(dx)) * on_stair_mask * speed_gate
+            else:
+                stair_prog = np.float32(0.0)
+            r_stair_speed_match = float(np.float32(speed_match + stair_prog))
+    else:
+        r_stair_speed_match = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
 
     # 10. Stair ascent elevation reward (x >= stair_start_x)
     if root_x is not None and root_z is not None:
@@ -1396,8 +1432,9 @@ def compute_rewards(
         "foot_clearance": weights.get("foot_clearance", 100.0) * r_clearance,
         "foot_lift_reward": weights.get("foot_lift_reward", 2.5) * r_foot_lift,
         "stumble": weights.get("stumble", 1.5) * r_stumble,
-        "w_centering": weights.get("w_centering", 1.5) * r_centering if terrain_mode == "stairs" else zero_val,
+        "w_centering": weights.get("w_centering", 1.5) * r_centering if (terrain_mode == "stairs" or stair_corridor_half_w is not None) else zero_val,
         "stair_ascent": weights.get("stair_ascent", 0.0) * r_stair_ascent,
+        "stair_speed_match": r_stair_speed_match if curriculum_stairs_active else zero_val,
         "alive_bonus": weights.get("alive_bonus", 0.05) * r_alive,
         "standstill_penalty": weights.get("standstill_penalty", -0.5) * r_standstill,
         "double_support_penalty": weights.get("double_support_penalty", -1.2) * r_double_support,
@@ -1443,6 +1480,7 @@ def compute_rewards(
             "stumble": float(r_stumble),
             "pen_stumble": float(r_stumble),
             "stair_ascent": float(r_stair_ascent),
+            "stair_speed_match": float(r_stair_speed_match),
             "alive_bonus": float(weighted_terms["alive_bonus"]),
             "standstill_penalty": float(weighted_terms["standstill_penalty"]),
             "feet_air_time": float(weighted_terms["feet_air_time"]),
@@ -1493,6 +1531,7 @@ def compute_rewards(
         "stumble": r_stumble.astype(np.float32),
         "pen_stumble": r_stumble.astype(np.float32),
         "stair_ascent": r_stair_ascent.astype(np.float32),
+        "stair_speed_match": r_stair_speed_match.astype(np.float32),
         "alive_bonus": weighted_terms_batch["alive_bonus"],
         "standstill_penalty": weighted_terms_batch["standstill_penalty"],
         "feet_air_time": weighted_terms_batch["feet_air_time"],
