@@ -1124,26 +1124,21 @@ def compute_rewards(
         else:
             r_centering = float(-np.float32(3.0) * np.float32(excess_y) * np.float32(in_approach))
 
-    if curriculum_stairs_active:
+    # The gauntlet bonus is earned on the stairs with accepted world-X progress,
+    # not by matching a slow avoidance command anywhere in the slalom.
+    if curriculum_stairs_active and root_x is not None:
+        on_stairs = np.asarray(root_x, dtype=np.float32) >= np.float32(stair_start_x)
         if is_batch:
-            speed_gate = (active_walk & (vel_x > 0.05)).astype(np.float32)
+            speed_gate = (active_walk & (vel_x > np.float32(0.05)) & (dx > 0.0) & on_stairs).astype(np.float32)
             speed_match = np.float32(2.0) * np.exp(-np.square(vel_x - cmd_x) / np.float32(0.005)) * speed_gate
-            if root_x is not None:
-                rx_s = np.asarray(root_x, dtype=np.float32)
-                on_stair_mask = (rx_s >= np.float32(stair_start_x)).astype(np.float32)
-                stair_prog = np.float32(80.0) * np.maximum(np.float32(0.0), dx) * on_stair_mask * speed_gate
-            else:
-                stair_prog = np.zeros(base_lin.shape[0], dtype=np.float32)
+            stair_prog = np.float32(80.0) * np.maximum(np.float32(0.0), dx) * speed_gate
             r_stair_speed_match = (speed_match + stair_prog).astype(np.float32)
         else:
-            speed_gate = np.float32(1.0) if (active_walk and float(vel_x) > 0.05) else np.float32(0.0)
+            speed_gate = np.float32(
+                active_walk and vel_x > np.float32(0.05) and dx > 0.0 and on_stairs
+            )
             speed_match = np.float32(2.0) * np.exp(-np.square(np.float32(vel_x) - np.float32(cmd_x)) / np.float32(0.005)) * speed_gate
-            if root_x is not None:
-                rx_s = np.asarray(root_x, dtype=np.float32)
-                on_stair_mask = np.float32(1.0) if float(rx_s) >= float(stair_start_x) else np.float32(0.0)
-                stair_prog = np.float32(80.0) * max(np.float32(0.0), np.float32(dx)) * on_stair_mask * speed_gate
-            else:
-                stair_prog = np.float32(0.0)
+            stair_prog = np.float32(80.0) * max(np.float32(0.0), np.float32(dx)) * speed_gate
             r_stair_speed_match = float(np.float32(speed_match + stair_prog))
     else:
         r_stair_speed_match = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0

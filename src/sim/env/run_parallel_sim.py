@@ -716,10 +716,20 @@ class ParallelSimRunner:
         head_yaw = float(d.sensordata[12]) if len(d.sensordata) > 13 else 0.0
         head_pitch = float(d.sensordata[13]) if len(d.sensordata) > 13 else 0.0
         now_s = float(self.episode_steps[env_idx] * self.control_dt)
+        yaw = float(quat_to_yaw(d.qpos[3:7]))
+        ray_kwargs = {}
+        if self.terrain_mode == "curriculum" and self.curriculum_stage == 3 and self.head_tof_site_id >= 0:
+            site_pos = np.asarray(d.site_xpos[self.head_tof_site_id], dtype=np.float64)
+            site_dir = np.asarray(d.site_xmat[self.head_tof_site_id], dtype=np.float64).reshape(3, 3)[:, 2]
+            horiz = math.hypot(float(site_dir[0]), float(site_dir[1]))
+            ray_angle = math.atan2(float(site_dir[1]), float(site_dir[0])) if horiz > 1e-6 else (yaw + head_yaw)
+            hit_xy = (site_pos + rng_m * site_dir)[:2] if rng_m < lidar_max else None
+            ray_kwargs = dict(hit_world_xy=hit_xy, ray_origin_xy=site_pos[:2], ray_world_angle=ray_angle)
         self.head_scanners[env_idx].update(
             head_yaw, head_pitch, rng_m, now_s,
             pos_xy=np.asarray(d.qpos[:2], dtype=np.float32),
-            yaw=float(quat_to_yaw(d.qpos[3:7])),
+            yaw=yaw,
+            **ray_kwargs,
         )
         return rng_m
 
@@ -808,15 +818,18 @@ class ParallelSimRunner:
                 pos_x, pos_y = float(pos_xy[0]), float(pos_xy[1])
                 vx, vy, wz = float(cmd[0]), float(cmd[1]), float(cmd[2])
                 max_wz = float(self.nav_planner.cfg.max_wz)
+                outward_or_parallel_heading = (
+                    self.curriculum_stage != 3 or pos_y * math.sin(yaw) >= 0.0
+                )
 
                 if 0.35 <= pos_x <= self.stair_max_x:
-                    if pos_y > 0.26 and wz > 0.0:
+                    if pos_y > 0.26 and wz > 0.0 and outward_or_parallel_heading:
                         wz = -0.35
-                    elif pos_y < -0.26 and wz < 0.0:
+                    elif pos_y < -0.26 and wz < 0.0 and outward_or_parallel_heading:
                         wz = 0.35
-                    if pos_y > 0.15 and yaw > 0.55 and wz > 0.0:
+                    if pos_y > 0.15 and yaw > 0.55 and wz > 0.0 and outward_or_parallel_heading:
                         wz = -0.45
-                    elif pos_y < -0.15 and yaw < -0.55 and wz < 0.0:
+                    elif pos_y < -0.15 and yaw < -0.55 and wz < 0.0 and outward_or_parallel_heading:
                         wz = 0.45
 
                 safe_lane_y = float(self.stair_half_w) - 0.13
@@ -833,6 +846,27 @@ class ParallelSimRunner:
                             vx = min(vx, 0.16)
                     elif abs(yaw_err) > 0.45:
                         vx = min(vx, 0.12)
+                elif (
+                    self.curriculum_stage == 3
+                    and (self.stair_min_x - 0.30) <= pos_x <= self.stair_max_x
+                    and abs(pos_y) <= safe_lane_y
+                ):
+                    dx_entry = max(0.25, (self.stair_min_x + 0.25) - pos_x) if pos_x < self.stair_min_x else 0.50
+                    target_yaw = float(np.clip(math.atan2(-pos_y, dx_entry), -0.25, 0.25))
+                    yaw_err = math.atan2(math.sin(target_yaw - yaw), math.cos(target_yaw - yaw))
+                    if abs(yaw_err) > 0.25:
+                        wz = float(np.clip(yaw_err * 2.0, -max_wz, max_wz))
+                        # Keep the inner-lane funnel from undoing the corridor guard
+                        # for an outward or parallel heading at the corridor edge.
+                        if abs(pos_y) > 0.26 and pos_y * math.sin(yaw) >= 0.0:
+                            if pos_y > 0.0 and wz > 0.0:
+                                wz = -abs(wz)
+                            elif pos_y < 0.0 and wz < 0.0:
+                                wz = abs(wz)
+                        max_vx = float(self.nav_planner.cfg.max_vx)
+                        excess = min(1.0, (abs(yaw_err) - 0.25) / 0.55)
+                        vx_cap = max_vx - (max_vx - 0.12) * excess
+                        vx = min(vx, vx_cap)
 
                 cmd = np.array([vx, vy, wz], dtype=np.float32)
             self.commands[env_idx, :3] = cmd
@@ -869,13 +903,16 @@ class ParallelSimRunner:
             and self.curriculum_stage >= 1
             and self._has_active_obstacles()
         ):
-            return randomize_pillars(
+            active_pillars = randomize_pillars(
                 self.model,
                 stage=self.curriculum_stage,
                 rng=self.rng,
                 density_rho=self.pillar_density,
                 jitter_xy=self.pillar_jitter_xy,
             )
+            # The moved world geoms need fresh collision bounds before any worker steps.
+            mujoco.mj_setConst(self.model, self._dynamics_data)
+            return active_pillars
         return []
 
     def _randomize_model_dynamics(self):
@@ -1652,7 +1689,11 @@ class ParallelSimRunner:
 
         # Vectorized reward computation across all environments
         straight_cmd = (np.abs(step_commands[:, 2]) < 0.05) | self.ep_guided_straight
-        curriculum_stairs = (self.terrain_mode == "curriculum") and self._has_active_stairs()
+        curriculum_stairs = (
+            self.terrain_mode == "curriculum"
+            and self.curriculum_stage == 3
+            and self._has_active_stairs()
+        )
         reward_dict, weighted_terms = compute_rewards(
             base_lin_vel=base_lin_vel_body,
             cmd_lin_vel=cmd_lin_vel,

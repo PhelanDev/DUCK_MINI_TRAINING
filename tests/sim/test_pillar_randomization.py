@@ -14,6 +14,45 @@ from sim.env.terrain_curriculum import ALL_PILLAR_NAMES, apply_stage, randomize_
 XML_V2 = Path(__file__).resolve().parents[2] / "src" / "robot" / "cyberduck_v2.xml"
 
 
+@pytest.mark.parametrize("stage", [2, 3])
+@pytest.mark.parametrize("seed", [0, 1, 234])
+@pytest.mark.parametrize("num_envs", [1, 2])
+def test_randomized_reset_collision_bounds_match_pillar_geometry(stage, seed, num_envs):
+    """Batch resets must not miss a real pillar/head overlap until the next iteration."""
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(
+        stage=stage, terrain_mode="curriculum", num_envs=num_envs, num_threads=1,
+        randomize_pillars=True, pillar_density=0.90, pillar_jitter=0.06,
+    )
+    try:
+        runner.rng = np.random.default_rng(seed)
+        runner.reset()
+        model, data = runner.model, runner.datas[0]
+        head_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "head")
+        head_geoms = [g for g in range(model.ngeom) if model.geom_bodyid[g] == head_id
+                      and (model.geom_contype[g] or model.geom_conaffinity[g])]
+        overlaps = 0
+        for name in ("pillar_l3_left", "pillar_l3_right"):
+            pillar = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
+            if model.geom_pos[pillar, 2] <= 0.0:
+                continue
+            px, py = model.geom_pos[pillar, :2]
+            data.qpos[:3] = [px - 0.1215, py - 0.04, 0.202]
+            data.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+            data.qpos[7:15] = runner.cfg.nominal_qpos
+            mujoco.mj_forward(model, data)
+            contact_pairs = {frozenset((int(c.geom1), int(c.geom2))) for c in data.contact}
+            for head_geom in head_geoms:
+                # Direct narrow-phase distance is independent of the cached BVH traversal.
+                if mujoco.mj_geomDistance(model, data, pillar, head_geom, 1.0, None) < -1e-4:
+                    overlaps += 1
+                    assert frozenset((pillar, head_geom)) in contact_pairs
+        assert overlaps > 0, "Probe must exercise a genuine collision, not an empty scene"
+    finally:
+        runner.close()
+
+
 def test_randomize_pillars_respects_spawn_and_gap_safety():
     model = mujoco.MjModel.from_xml_path(str(XML_V2))
     apply_stage(model, stage=2)

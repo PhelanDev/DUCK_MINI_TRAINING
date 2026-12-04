@@ -41,6 +41,10 @@ class ActiveHeadScanner:
         now_s: float,
         pos_xy: Optional[np.ndarray] = None,
         yaw: Optional[float] = None,
+        *,
+        hit_world_xy: Optional[np.ndarray] = None,
+        ray_origin_xy: Optional[np.ndarray] = None,
+        ray_world_angle: Optional[float] = None,
     ) -> None:
         head_yaw = float(head_yaw_rad)
         pitch = float(head_pitch_rad)
@@ -56,29 +60,38 @@ class ActiveHeadScanner:
             projected = self.max_range_m
         else:
             projected = min(self.max_range_m, max(0.0, rng * math.cos(pitch)))
-        if pos_xy is not None and yaw is not None:
+        if hit_world_xy is not None and projected < self.max_range_m:
+            self._ranges[idx] = projected
+            self._timestamps[idx] = float(now_s)
+            self._world_hits[idx] = np.asarray(hit_world_xy, dtype=np.float64)[:2].copy()
+        elif projected < self.max_range_m and pos_xy is not None and yaw is not None:
             world_angle = float(yaw) + head_yaw
-            if projected < self.max_range_m:
+            self._ranges[idx] = projected
+            self._timestamps[idx] = float(now_s)
+            self._world_hits[idx] = np.asarray(pos_xy, dtype=np.float64)[:2] + projected * np.array(
+                [math.cos(world_angle), math.sin(world_angle)]
+            )
+        elif projected >= self.max_range_m:
+            origin = ray_origin_xy if ray_origin_xy is not None else pos_xy
+            world_angle = (
+                float(ray_world_angle)
+                if ray_world_angle is not None
+                else (float(yaw) + head_yaw if yaw is not None else None)
+            )
+            prev_pt = self._world_hits[idx]
+            should_clear = prev_pt is None or origin is None or world_angle is None
+            if prev_pt is not None and origin is not None and world_angle is not None:
+                dxy = prev_pt - np.asarray(origin, dtype=np.float64)[:2]
+                if math.hypot(float(dxy[0]), float(dxy[1])) <= 1e-6:
+                    should_clear = True
+                else:
+                    pt_ang = math.atan2(float(dxy[1]), float(dxy[0]))
+                    delta = math.atan2(math.sin(pt_ang - world_angle), math.cos(pt_ang - world_angle))
+                    should_clear = abs(delta) <= math.radians(3.0)
+            if should_clear:
                 self._ranges[idx] = projected
                 self._timestamps[idx] = float(now_s)
-                self._world_hits[idx] = np.asarray(pos_xy, dtype=np.float64)[:2] + projected * np.array(
-                    [math.cos(world_angle), math.sin(world_angle)]
-                )
-            else:
-                prev_pt = self._world_hits[idx]
-                should_clear = prev_pt is None
-                if prev_pt is not None:
-                    dxy = prev_pt - np.asarray(pos_xy, dtype=np.float64)[:2]
-                    if math.hypot(float(dxy[0]), float(dxy[1])) <= 1e-6:
-                        should_clear = True
-                    else:
-                        pt_ang = math.atan2(float(dxy[1]), float(dxy[0]))
-                        delta = math.atan2(math.sin(pt_ang - world_angle), math.cos(pt_ang - world_angle))
-                        should_clear = abs(delta) <= math.radians(3.0)
-                if should_clear:
-                    self._ranges[idx] = projected
-                    self._timestamps[idx] = float(now_s)
-                    self._world_hits[idx] = None
+                self._world_hits[idx] = None
         else:
             self._ranges[idx] = projected
             self._timestamps[idx] = float(now_s)

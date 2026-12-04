@@ -398,8 +398,8 @@ def test_curriculum_stair_corridor_centering_and_speed_match_rewards():
         stair_corridor_half_w=0.45,
         curriculum_stairs_active=True,
     )
-    assert r_safe["total_reward"] > r_slow["total_reward"] + 1.5
-    assert wt_safe["stair_speed_match"] > wt_slow["stair_speed_match"] + 1.5
+    assert wt_safe["stair_speed_match"] == pytest.approx(0.0)
+    assert wt_slow["stair_speed_match"] == pytest.approx(0.0)
 
     r_on, wt_on = compute_rewards(
         **{**base, "root_x": 1.75, "root_y": 0.0},
@@ -407,6 +407,18 @@ def test_curriculum_stair_corridor_centering_and_speed_match_rewards():
         curriculum_stairs_active=True,
     )
     assert wt_on["stair_speed_match"] > wt_safe["stair_speed_match"] + 0.2
+    _, wt_on_slow = compute_rewards(
+        **{
+            **base,
+            "root_x": 1.75,
+            "root_y": 0.0,
+            "base_lin_vel": np.array([0.10, 0.0, 0.0], dtype=np.float32),
+            "delta_root_x": 0.002,
+        },
+        stair_corridor_half_w=0.45,
+        curriculum_stairs_active=True,
+    )
+    assert wt_on["stair_speed_match"] > wt_on_slow["stair_speed_match"] + 1.5
 
     r_batch, wt_batch = compute_rewards(
         base_lin_vel=np.array([[0.20, 0.0, 0.0], [0.10, 0.0, 0.0]], dtype=np.float32),
@@ -431,3 +443,79 @@ def test_curriculum_stair_corridor_centering_and_speed_match_rewards():
     assert float(r_batch["total_reward"][0]) == pytest.approx(r_on["total_reward"], abs=1e-5)
     assert float(wt_batch["stair_speed_match"][0]) == pytest.approx(wt_on["stair_speed_match"], abs=1e-5)
     assert float(wt_batch["w_centering"][1]) == pytest.approx(wt_edge["w_centering"], abs=1e-5)
+
+
+@pytest.mark.parametrize("batch_size", [None, 1, 3])
+@pytest.mark.parametrize(
+    "root_x,dx,velocity,expected",
+    [
+        (1.10, 0.002, 0.10, 0.0),
+        (None, 0.002, 0.10, 0.0),
+        (np.nextafter(np.float32(1.65), np.float32(-np.inf)), 0.002, 0.10, 0.0),
+        (np.float32(1.65), 0.002, 0.10, 2.16),
+        (np.nextafter(np.float32(1.65), np.float32(np.inf)), 0.002, 0.10, 2.16),
+        (1.75, 0.0, 0.10, 0.0),
+        (1.75, -0.002, 0.10, 0.0),
+        (1.75, np.nan, 0.10, 0.0),
+        (1.75, np.inf, 0.10, 0.0),
+        (1.75, 0.002, np.float32(0.05), 0.0),
+        (1.75, 0.002, np.nextafter(np.float32(0.05), np.float32(np.inf)), 2.16),
+    ],
+)
+def test_stair_speed_bonus_requires_stair_location_and_valid_world_progress(
+    batch_size, root_x, dx, velocity, expected
+):
+    """A slow local command or body-frame motion cannot earn a stair bonus on the flat."""
+    def vector(values):
+        values = np.asarray(values, dtype=np.float32)
+        return values if batch_size is None else np.tile(values, (batch_size, 1))
+
+    def scalar(value):
+        return value if batch_size is None else np.full(batch_size, value, dtype=np.float32)
+
+    rewards, terms = compute_rewards(
+        base_lin_vel=vector([velocity, 0.0, 0.0]),
+        cmd_lin_vel=vector([velocity, 0.0, 0.0]),
+        base_ang_vel=vector([0.0, 0.0, 0.0]),
+        cmd_ang_vel=scalar(0.0),
+        proj_gravity=vector([0.0, 0.0, -1.0]),
+        joint_torques=vector([0.0] * 8),
+        joint_vel=vector([0.0] * 8),
+        foot_contact=vector([1.0, 0.0, 0.0, 1.0]),
+        root_x=None if root_x is None else scalar(root_x),
+        delta_root_x=scalar(dx),
+        stair_start_x=1.65,
+        terrain_mode="curriculum",
+        curriculum_stairs_active=True,
+        return_components=True,
+    )
+    np.testing.assert_allclose(terms["stair_speed_match"], expected, atol=1e-6)
+    assert np.all(np.isfinite(rewards["total_reward"]))
+    if batch_size is not None:
+        assert terms["stair_speed_match"].shape == (batch_size,)
+        assert terms["stair_speed_match"].dtype == np.float32
+
+
+@pytest.mark.parametrize("stage", range(4))
+def test_gauntlet_reward_options_do_not_leak_into_earlier_stages(monkeypatch, stage):
+    import sim.env.run_parallel_sim as sim
+
+    captured = {}
+    original = sim.compute_rewards
+
+    def capture(**kwargs):
+        captured.update(kwargs)
+        return original(**kwargs)
+
+    monkeypatch.setattr(sim, "compute_rewards", capture)
+    runner = sim.ParallelSimRunner(
+        stage=stage, terrain_mode="curriculum", num_envs=1, num_threads=1
+    )
+    try:
+        runner.rng = np.random.default_rng(0)
+        runner.reset()
+        runner.step_arrays(np.zeros((1, 8), dtype=np.float32))
+        assert captured["curriculum_stairs_active"] is (stage == 3)
+        assert captured["stair_corridor_half_w"] == (runner.stair_half_w if stage == 3 else None)
+    finally:
+        runner.close()
