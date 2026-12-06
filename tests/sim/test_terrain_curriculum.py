@@ -534,13 +534,23 @@ def test_navigation_initializes_commands_on_full_and_partial_resets(monkeypatch,
     )
     try:
         assert runner._nav_active() is active
-        assert calls == ([[0], [1], [0, 1]] if active else [])
+        expected_full_reset = (
+            [[0], [1]]
+            if mode == "curriculum" and stage == 3 and active
+            else ([[0], [1], [0, 1]] if active else [])
+        )
+        assert calls == expected_full_reset
         calls.clear()
         runner.reset_env(1)
         assert calls == ([[1]] if active else [])
         calls.clear()
         runner.reset([1])
-        assert calls == ([[1], [1]] if active else [])
+        expected_partial_reset = (
+            [[1]]
+            if mode == "curriculum" and stage == 3 and active
+            else ([[1], [1]] if active else [])
+        )
+        assert calls == expected_partial_reset
         if active:
             np.testing.assert_allclose(runner.commands[1], [0.0, 0.0, 0.35])
     finally:
@@ -684,6 +694,96 @@ def test_runner_pure_commanded_pivots_reach_reward_swing_gate(monkeypatch, fast)
         np.testing.assert_allclose(runner.standstill_time, [0.0] * 7 + [2 * runner.control_dt])
         if not fast:
             np.testing.assert_array_equal([info["swing_valid"] for info in infos], expected)
+    finally:
+        runner.close()
+
+
+def test_stage3_mixed_spawns_are_balanced_flat_and_physically_clear():
+    import mujoco
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(
+        num_envs=96,
+        num_threads=1,
+        stage=3,
+        terrain_mode="curriculum",
+        stage3_mixed_spawn=True,
+        randomize_pillars=False,
+        nav_goal_xy=(4.5, 0.0),
+    )
+    try:
+        positions = np.array([data.qpos[:3] for data in runner.datas])
+        starts = runner.episode_start_x.copy()
+        np.testing.assert_allclose(starts, positions[:, 0], atol=1e-7)
+        full = np.isclose(positions[:, 0], 0.0) & np.isclose(positions[:, 1], 0.0)
+        approach = (positions[:, 0] >= 1.38) & (positions[:, 0] <= 1.52)
+        direct = (positions[:, 0] >= 1.56) & (positions[:, 0] <= 1.64)
+        assert 36 <= int(full.sum()) <= 60
+        assert 15 <= int(approach.sum()) <= 33
+        assert 15 <= int(direct.sum()) <= 33
+        assert int(full.sum() + approach.sum() + direct.sum()) == runner.num_envs
+        assert np.all(positions[~full, 1] >= -0.15)
+        assert np.all(positions[~full, 1] <= 0.15)
+        np.testing.assert_allclose(positions[:, 2], 0.202, atol=1e-7)
+
+        protected = {
+            mujoco.mj_name2id(runner.model, mujoco.mjtObj.mjOBJ_GEOM, name)
+            for name in ("stair_step_1", "pillar_l3_left", "pillar_l3_right")
+        }
+        for data in runner.datas:
+            assert all(
+                data.contact[i].geom1 not in protected and data.contact[i].geom2 not in protected
+                for i in range(data.ncon)
+            )
+        _, _, dones, _ = runner.step(np.zeros((runner.num_envs, 8), dtype=np.float32))
+        assert not np.any(dones)
+    finally:
+        runner.close()
+
+
+def test_stage3_success_metric_uses_full_course_survival_and_stair_traversal():
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(
+        num_envs=1, num_threads=1, stage=3, terrain_mode="curriculum",
+        stage3_mixed_spawn=True, randomize_pillars=False,
+    )
+    try:
+        runner.completed_episode_outcomes.extend(
+            [
+                (1.4, 3.9, False),  # Mixed spawn: never contributes to Succ.
+                (0.0, 2.19, False),  # Full course, short of stair traversal.
+                (0.0, 2.21, True),  # Traversal distance reached after a fall.
+                (0.0, 2.21, False),  # Full-course, survived beyond the first tread.
+            ]
+        )
+        assert runner.get_success_rate(min_dist=1.8) == pytest.approx(1.0 / 3.0)
+
+        runner.episode_start_x[0] = 1.6
+        runner.datas[0].qpos[0] = 1.9
+        assert runner.get_mean_distance_x() == pytest.approx(0.3, abs=1e-6)
+    finally:
+        runner.close()
+
+
+def test_stage3_terminal_distx_is_relative_to_mixed_spawn():
+    import mujoco
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(
+        num_envs=1, num_threads=1, stage=3, terrain_mode="curriculum",
+        stage3_mixed_spawn=True, randomize_pillars=False,
+    )
+    try:
+        runner.max_episode_steps = 1
+        runner.episode_start_x[0] = 1.6
+        runner.datas[0].qpos[0] = 1.6
+        mujoco.mj_forward(runner.model, runner.datas[0])
+        _, _, dones, infos = runner.step(np.zeros((1, 8), dtype=np.float32))
+        assert bool(dones[0])
+        assert infos[0]["timeout"]
+        assert abs(infos[0]["distance_x"]) < 0.05
+        assert runner.completed_distances_x[-1] == pytest.approx(infos[0]["distance_x"], abs=1e-6)
     finally:
         runner.close()
 

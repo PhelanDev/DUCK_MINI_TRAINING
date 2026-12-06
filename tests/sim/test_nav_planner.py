@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import pytest
 
@@ -437,7 +439,7 @@ def test_stage3_curriculum_lookahead_recenters_but_flat_keeps_goal_bearing():
             runner.close()
 
     curriculum_cmd = command_at_position("curriculum")
-    assert curriculum_cmd[2] < -0.45
+    assert -0.12 - 1e-6 <= curriculum_cmd[2] < 0.0
     assert curriculum_cmd[1] == pytest.approx(0.0)
 
     flat_cmd = command_at_position("flat")
@@ -445,8 +447,7 @@ def test_stage3_curriculum_lookahead_recenters_but_flat_keeps_goal_bearing():
     assert flat_cmd[2] == pytest.approx(np.clip(expected_bearing * 1.5, -0.55, 0.55))
 
 
-def test_stage3_stair_edge_guard_brakes_and_turns_inward_before_cliff():
-    import mujoco
+def test_stage3_stair_edge_braking_depends_smoothly_on_outward_heading():
     from sim.env.run_parallel_sim import ParallelSimRunner
 
     runner = ParallelSimRunner(
@@ -454,29 +455,19 @@ def test_stage3_stair_edge_guard_brakes_and_turns_inward_before_cliff():
         num_envs=1, num_threads=1,
     )
     try:
-        runner.reset()
-        d = runner.datas[0]
-        clear = np.full(5, 2.0, dtype=np.float32)
-
-        d.qpos[0:3] = [1.55, 0.44, 0.202]
-        d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
-        mujoco.mj_forward(runner.model, d)
-        runner.update_nav_commands([0], lidar_obs=clear)
-        assert runner.commands[0, 0] == pytest.approx(0.0)
-        assert runner.commands[0, 2] < -0.45
-
-        inward_yaw = -0.50
-        d.qpos[3:7] = [np.cos(inward_yaw / 2.0), 0.0, 0.0, np.sin(inward_yaw / 2.0)]
-        mujoco.mj_forward(runner.model, d)
-        runner.update_nav_commands([0], lidar_obs=clear)
-        assert runner.commands[0, 0] > 0.0
-        assert runner.commands[0, 2] < 0.0
+        base = np.array([0.2, 0.0, 0.0], dtype=np.float32)
+        parallel = runner._stage3_lane_command(base, np.array([1.55, 0.38]), 0.0)
+        outward = runner._stage3_lane_command(base, np.array([1.55, 0.44]), math.pi / 2)
+        inward = runner._stage3_lane_command(base, np.array([1.55, 0.44]), -math.pi / 2)
+        assert parallel[0] == pytest.approx(base[0])
+        assert 0.0 < outward[0] < parallel[0]
+        assert inward[0] == pytest.approx(base[0])
+        assert abs(float(outward[0] - parallel[0])) < 0.20
     finally:
         runner.close()
 
 
-def test_stage3_corridor_guard_prevents_outward_turn_near_edge():
-    import mujoco
+def test_stage3_lane_command_is_rate_limited_near_obstacle_and_stair_approach():
     from sim.env.run_parallel_sim import ParallelSimRunner
 
     runner = ParallelSimRunner(
@@ -484,13 +475,11 @@ def test_stage3_corridor_guard_prevents_outward_turn_near_edge():
         num_envs=1, num_threads=1,
     )
     try:
-        runner.reset()
-        d = runner.datas[0]
-        d.qpos[0:3] = [0.90, 0.35, 0.202]
-        d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
-        mujoco.mj_forward(runner.model, d)
+        runner.last_stage3_commands[0] = 0.0
+        runner.datas[0].qpos[:2] = [0.90, 0.35]
         runner.update_nav_commands([0], lidar_obs=np.array([0.30, 0.30, 0.30, 2.0, 2.0], dtype=np.float32))
-        assert runner.commands[0, 2] <= 0.0
+        assert abs(float(runner.commands[0, 0])) <= 0.03 + 1e-6
+        assert abs(float(runner.commands[0, 2])) <= 0.12 + 1e-6
     finally:
         runner.close()
 

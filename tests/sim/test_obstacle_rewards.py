@@ -103,6 +103,43 @@ def test_compute_rewards_backward_compatible():
     assert pytest.approx(out_orig["tracking_ang_vel"]) == out_explicit["tracking_ang_vel"]
 
 
+def test_stage3_pivot_reward_is_below_forward_stair_progress_reward():
+    cfg = MicroDuck8DoFConfig()
+    common = dict(
+        base_ang_vel=np.array([0.0, 0.0, 0.275], dtype=np.float32),
+        proj_gravity=np.array([0.0, 0.0, -1.0], dtype=np.float32),
+        joint_torques=np.zeros(8, dtype=np.float32),
+        joint_vel=np.zeros(8, dtype=np.float32),
+        foot_contact=np.array([1.0, 1.0, 0.0, 0.0], dtype=np.float32),
+        weights=cfg.REWARD_WEIGHTS,
+        terrain_mode="curriculum",
+        curriculum_stairs_active=True,
+    )
+    pivot = compute_rewards(
+        **common,
+        base_lin_vel=np.zeros(3, dtype=np.float32),
+        cmd_lin_vel=np.zeros(3, dtype=np.float32),
+        cmd_ang_vel=0.275,
+        delta_root_x=0.0,
+        standstill_time=0.0,
+        swing_valid=np.zeros(2, dtype=bool),
+    )
+    climb = compute_rewards(
+        **{**common, "base_ang_vel": np.zeros(3, dtype=np.float32)},
+        base_lin_vel=np.array([0.18, 0.0, 0.0], dtype=np.float32),
+        cmd_lin_vel=np.array([0.18, 0.0, 0.0], dtype=np.float32),
+        cmd_ang_vel=0.0,
+        root_x=1.75,
+        root_z=0.23,
+        delta_root_x=0.0036,
+        standstill_time=0.0,
+        swing_valid=np.zeros(2, dtype=bool),
+        stair_start_x=1.65,
+    )
+    assert pivot["total_reward"] == pytest.approx(-0.95, abs=1e-5)
+    assert climb["total_reward"] > pivot["total_reward"]
+
+
 def test_parallel_sim_tracks_d_min_and_d_min_dot():
     """Verify DuckParallelSim calculates d_min and d_min_dot across steps."""
     sim = DuckParallelSim(

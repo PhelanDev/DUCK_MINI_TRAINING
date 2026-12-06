@@ -18,6 +18,17 @@ def wrap_to_pi(angle: float) -> float:
     return float((angle + np.pi) % (2.0 * np.pi) - np.pi)
 
 
+def smoothstep(start: float, end: float, value: float) -> float:
+    """C1-continuous ramp from zero to one over [start, end]."""
+    t = float(np.clip((value - start) / max(end - start, 1e-8), 0.0, 1.0))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def curriculum_lookahead(lateral_offset: float) -> float:
+    """Smoothly shorten Stage 3 lookahead as the robot moves off center."""
+    return 0.85 - 0.30 * smoothstep(0.12, 0.32, abs(float(lateral_offset)))
+
+
 @dataclass
 class NavPlannerConfig:
     max_vx: float = 0.30
@@ -47,6 +58,7 @@ class LidarWaypointPlanner:
         yaw: float,
         goal_xy: np.ndarray,
         lidar_ranges: Optional[np.ndarray] = None,
+        continuous_steering: bool = False,
     ) -> np.ndarray:
         """Compute navigation command [vx, vy, wz] towards goal with 5-ray gap steering."""
         if self.is_goal_reached(pos_xy, goal_xy):
@@ -83,7 +95,7 @@ class LidarWaypointPlanner:
                                     eff_ranges[j] = min(eff_ranges[j], ranges[i])
 
         # Velocity scaling: hard stop when blocked ahead or boxed in on all rays
-        if all_blocked or fwd_clearance <= self.cfg.stop_dist:
+        if all_blocked or (fwd_clearance <= self.cfg.stop_dist and not continuous_steering):
             vx = 0.0
             vy = 0.0
             right_clearance = float(np.min(ranges[:2]))
@@ -102,8 +114,14 @@ class LidarWaypointPlanner:
                 norm_ranges = eff_ranges / max(self.cfg.max_range, 1e-4)
                 ang_diffs = np.array([abs(wrap_to_pi(float(a - goal_bearing))) for a in RAY_ANGLES], dtype=np.float32)
                 scores = norm_ranges - ang_diffs - 2.0 * (eff_ranges < self.cfg.safe_dist)
-                best_idx = int(np.argmax(scores))
-                target_steer = float(RAY_ANGLES[best_idx])
+                if continuous_steering:
+                    weights = np.exp((scores - np.max(scores)) / 0.12)
+                    target_steer = float(
+                        np.arctan2(np.sum(weights * np.sin(RAY_ANGLES)), np.sum(weights * np.cos(RAY_ANGLES)))
+                    )
+                else:
+                    best_idx = int(np.argmax(scores))
+                    target_steer = float(RAY_ANGLES[best_idx])
 
         eff_fwd_clearance = float(np.min(eff_ranges[1:4]))
         clearance_scale = float(np.clip(eff_fwd_clearance / max(self.cfg.safe_dist, 1e-4), 0.35, 1.0))
@@ -111,6 +129,8 @@ class LidarWaypointPlanner:
         dist_scale = min(1.0, dist)
 
         vx = float(np.clip(self.cfg.max_vx * clearance_scale * heading_scale * dist_scale, 0.0, self.cfg.max_vx))
+        if continuous_steering:
+            vx *= smoothstep(0.0, self.cfg.stop_dist, fwd_clearance)
         vy = 0.0  # shortcut: biped forward-walking primary, lateral crab-walk disabled
         wz = float(np.clip(target_steer * 1.5, -self.cfg.max_wz, self.cfg.max_wz))
 
@@ -122,7 +142,8 @@ class LidarWaypointPlanner:
         quat_wxyz: np.ndarray,
         goal_xy: np.ndarray,
         lidar_ranges: Optional[np.ndarray] = None,
+        continuous_steering: bool = False,
     ) -> np.ndarray:
         """Compute navigation command extracting heading yaw from quaternion [w, x, y, z]."""
         yaw = float(quat_to_yaw(quat_wxyz))
-        return self.compute_command(pos_xy, yaw, goal_xy, lidar_ranges)
+        return self.compute_command(pos_xy, yaw, goal_xy, lidar_ranges, continuous_steering=continuous_steering)
