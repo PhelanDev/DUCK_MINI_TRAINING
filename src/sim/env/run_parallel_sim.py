@@ -57,7 +57,12 @@ from sim.env.terrain_curriculum import (
 )
 from sim.behaviors.active_head_scanner import ActiveHeadScanner
 from sim.behaviors.self_righting import FallClassifier, FallPredictor, SelfRightingController
-from sim.behaviors.nav_planner import LidarWaypointPlanner, NavPlannerConfig
+from sim.behaviors.nav_planner import (
+    LidarWaypointPlanner,
+    NavPlannerConfig,
+    curriculum_lookahead,
+    smoothstep,
+)
 from robot.robot_spec import MODEL_PATH, MJCF_MODEL_NAME, REPO_ROOT, SRC_ROOT
 
 
@@ -286,6 +291,7 @@ class ParallelSimRunner:
         use_nav_planner: bool = False,
         nav_goal_xy: Tuple[float, float] = (2.0, 0.0),
         nav_planner_cfg: Optional[NavPlannerConfig] = None,
+        stage3_mixed_spawn: bool = False,
         max_action_delay_steps: int = 0,
         enable_limp_fall: bool = False,
         limp_kp_scale: float = 0.25,
@@ -386,6 +392,8 @@ class ParallelSimRunner:
             dtype=np.float32,
         )
         self.commands = np.zeros((self.num_envs, 3), dtype=np.float32)
+        self.last_stage3_commands = np.zeros((self.num_envs, 3), dtype=np.float32)
+        self.stage3_mixed_spawn = bool(stage3_mixed_spawn)
         self.stand_still = bool(stand_still)
         if not self.stand_still:
             # Default forward velocity command [vx=0.5, vy=0.0, wz=0.0]
@@ -393,11 +401,13 @@ class ParallelSimRunner:
 
         self.max_episode_steps = int(max_episode_steps)
         self.episode_steps = np.zeros(self.num_envs, dtype=np.int32)
+        self.episode_start_x = np.zeros(self.num_envs, dtype=np.float32)
         self.ep_promo_eligible = np.ones(self.num_envs, dtype=bool)
         self.ep_guided_straight = np.zeros(self.num_envs, dtype=bool)
         self.completed_ep_lens: deque = deque(maxlen=100)
         self.completed_distances_x: deque = deque(maxlen=100)
         self.completed_distances_y: deque = deque(maxlen=100)
+        self.completed_episode_outcomes: deque = deque(maxlen=100)
         self.completed_swing_clearances: deque = deque(maxlen=100)
         self.ep_swing_clr_sum = np.zeros(self.num_envs, dtype=np.float64)
         self.ep_swing_clr_count = np.zeros(self.num_envs, dtype=np.int32)
@@ -631,6 +641,7 @@ class ParallelSimRunner:
             self.completed_ep_lens.clear()
             self.completed_distances_x.clear()
             self.completed_distances_y.clear()
+            self.completed_episode_outcomes.clear()
             self.completed_swing_clearances.clear()
 
     def _extract_foot_dynamics(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -766,6 +777,11 @@ class ParallelSimRunner:
             indices = [int(i) for i in env_indices]
 
         goal_xy = np.asarray(self.nav_goal_xy, dtype=np.float32)[:2]
+        stage3_active = (
+            self.terrain_mode == "curriculum"
+            and self.curriculum_stage == 3
+            and self._has_active_stairs()
+        )
 
         for idx_k, env_idx in enumerate(indices):
             d = self.datas[env_idx]
@@ -799,7 +815,11 @@ class ParallelSimRunner:
             else:
                 raw_ray = self._get_lidar_ranges(env_idx)
 
-            lookahead = 0.55 if abs(float(pos_xy[1])) > 0.22 else 0.85
+            lookahead = (
+                curriculum_lookahead(float(pos_xy[1]))
+                if stage3_active
+                else (0.55 if abs(float(pos_xy[1])) > 0.22 else 0.85)
+            )
             eff_goal_xy = (
                 np.array(
                     [min(float(goal_xy[0]), float(pos_xy[0]) + lookahead), float(goal_xy[1])],
@@ -813,63 +833,68 @@ class ParallelSimRunner:
                 quat_wxyz=quat_wxyz,
                 goal_xy=eff_goal_xy,
                 lidar_ranges=raw_ray,
+                continuous_steering=stage3_active,
             )
-            if self.terrain_mode == "curriculum" and self._has_active_stairs():
-                pos_x, pos_y = float(pos_xy[0]), float(pos_xy[1])
-                vx, vy, wz = float(cmd[0]), float(cmd[1]), float(cmd[2])
-                max_wz = float(self.nav_planner.cfg.max_wz)
-                outward_or_parallel_heading = (
-                    self.curriculum_stage != 3 or pos_y * math.sin(yaw) >= 0.0
+            if stage3_active:
+                cmd = self._stage3_lane_command(cmd, pos_xy, yaw)
+                max_delta = np.array([1.49, np.inf, 5.95], dtype=np.float32) * self.control_dt
+                delta = np.clip(
+                    cmd - self.last_stage3_commands[env_idx], -max_delta, max_delta
                 )
+                self.last_stage3_commands[env_idx] += delta
+                self.commands[env_idx, :3] = self.last_stage3_commands[env_idx]
+            elif self.terrain_mode == "curriculum" and self._has_active_stairs():
+                self.commands[env_idx, :3] = self._legacy_stair_command(cmd, pos_xy, yaw)
+            else:
+                self.commands[env_idx, :3] = cmd
 
-                if 0.35 <= pos_x <= self.stair_max_x:
-                    if pos_y > 0.26 and wz > 0.0 and outward_or_parallel_heading:
-                        wz = -0.35
-                    elif pos_y < -0.26 and wz < 0.0 and outward_or_parallel_heading:
-                        wz = 0.35
-                    if pos_y > 0.15 and yaw > 0.55 and wz > 0.0 and outward_or_parallel_heading:
-                        wz = -0.45
-                    elif pos_y < -0.15 and yaw < -0.55 and wz < 0.0 and outward_or_parallel_heading:
-                        wz = 0.45
+    def _legacy_stair_command(self, command: np.ndarray, pos_xy: np.ndarray, yaw: float) -> np.ndarray:
+        """Keep the established Stage 1 corridor behavior unchanged."""
+        x, y = map(float, np.asarray(pos_xy, dtype=np.float32)[:2])
+        vx, vy, wz = map(float, command)
+        if 0.35 <= x <= self.stair_max_x:
+            if y > 0.26 and wz > 0.0:
+                wz = -0.35
+            elif y < -0.26 and wz < 0.0:
+                wz = 0.35
+            if y > 0.15 and yaw > 0.55 and wz > 0.0:
+                wz = -0.45
+            elif y < -0.15 and yaw < -0.55 and wz < 0.0:
+                wz = 0.45
 
-                safe_lane_y = float(self.stair_half_w) - 0.13
-                if (self.stair_min_x - 0.65) <= pos_x <= self.stair_max_x and abs(pos_y) > safe_lane_y:
-                    dx_entry = max(0.20, (self.stair_min_x + 0.15) - pos_x) if pos_x < self.stair_min_x else 0.45
-                    target_yaw = math.atan2(-pos_y, dx_entry)
-                    yaw_err = float(math.atan2(math.sin(target_yaw - yaw), math.cos(target_yaw - yaw)))
-                    wz = float(np.clip(yaw_err * 2.0, -max_wz, max_wz))
-                    inward = -math.copysign(1.0, pos_y) * math.sin(yaw)
-                    if pos_x >= self.stair_min_x - 0.25 and abs(pos_y) > (float(self.stair_half_w) - 0.06):
-                        if inward < 0.25:
-                            vx = 0.0
-                        else:
-                            vx = min(vx, 0.16)
-                    elif abs(yaw_err) > 0.45:
-                        vx = min(vx, 0.12)
-                elif (
-                    self.curriculum_stage == 3
-                    and (self.stair_min_x - 0.30) <= pos_x <= self.stair_max_x
-                    and abs(pos_y) <= safe_lane_y
-                ):
-                    dx_entry = max(0.25, (self.stair_min_x + 0.25) - pos_x) if pos_x < self.stair_min_x else 0.50
-                    target_yaw = float(np.clip(math.atan2(-pos_y, dx_entry), -0.25, 0.25))
-                    yaw_err = math.atan2(math.sin(target_yaw - yaw), math.cos(target_yaw - yaw))
-                    if abs(yaw_err) > 0.25:
-                        wz = float(np.clip(yaw_err * 2.0, -max_wz, max_wz))
-                        # Keep the inner-lane funnel from undoing the corridor guard
-                        # for an outward or parallel heading at the corridor edge.
-                        if abs(pos_y) > 0.26 and pos_y * math.sin(yaw) >= 0.0:
-                            if pos_y > 0.0 and wz > 0.0:
-                                wz = -abs(wz)
-                            elif pos_y < 0.0 and wz < 0.0:
-                                wz = abs(wz)
-                        max_vx = float(self.nav_planner.cfg.max_vx)
-                        excess = min(1.0, (abs(yaw_err) - 0.25) / 0.55)
-                        vx_cap = max_vx - (max_vx - 0.12) * excess
-                        vx = min(vx, vx_cap)
+        safe_lane_y = float(self.stair_half_w) - 0.13
+        if self.stair_min_x - 0.65 <= x <= self.stair_max_x and abs(y) > safe_lane_y:
+            dx_entry = max(0.20, self.stair_min_x + 0.15 - x) if x < self.stair_min_x else 0.45
+            target_yaw = math.atan2(-y, dx_entry)
+            yaw_error = math.atan2(math.sin(target_yaw - yaw), math.cos(target_yaw - yaw))
+            wz = float(np.clip(yaw_error * 2.0, -self.nav_planner.cfg.max_wz, self.nav_planner.cfg.max_wz))
+            inward = -math.copysign(1.0, y) * math.sin(yaw)
+            if x >= self.stair_min_x - 0.25 and abs(y) > self.stair_half_w - 0.06:
+                vx = 0.0 if inward < 0.25 else min(vx, 0.16)
+            elif abs(yaw_error) > 0.45:
+                vx = min(vx, 0.12)
+        return np.array([vx, vy, wz], dtype=np.float32)
 
-                cmd = np.array([vx, vy, wz], dtype=np.float32)
-            self.commands[env_idx, :3] = cmd
+    def _stage3_lane_command(
+        self, command: np.ndarray, pos_xy: np.ndarray, yaw: float
+    ) -> np.ndarray:
+        """Blend obstacle steering with a smooth center-lane and stair-entry target."""
+        x, y = map(float, np.asarray(pos_xy, dtype=np.float32)[:2])
+        cmd = np.asarray(command, dtype=np.float32).copy()
+        lane_weight = smoothstep(self.stair_min_x - 0.80, self.stair_min_x + 0.10, x)
+        dx_entry = max(0.35, self.stair_min_x + 0.20 - x)
+        target_yaw = math.atan2(-y, dx_entry)
+        yaw_error = math.atan2(math.sin(target_yaw - yaw), math.cos(target_yaw - yaw))
+        cmd[2] = np.clip(
+            float(cmd[2]) + lane_weight * yaw_error,
+            -self.nav_planner.cfg.max_wz,
+            self.nav_planner.cfg.max_wz,
+        )
+
+        edge_ramp = smoothstep(self.stair_half_w - 0.06, self.stair_half_w, abs(y))
+        outward_heading = max(0.0, math.copysign(1.0, y) * math.sin(yaw)) if y else 0.0
+        cmd[0] *= 1.0 - edge_ramp * outward_heading
+        return cmd
 
     def _has_active_obstacles(self) -> bool:
         """Return True if at least one obstacle geom is raised above the floor (z > 0.0)."""
@@ -955,8 +980,24 @@ class ParallelSimRunner:
         if self.include_emotions:
             self.current_emotions[env_idx] = self.rng.integers(0, NUM_EMOTIONS)
 
-        d.qpos[0:3] = self.model.qpos0[0:3]
-        d.qpos[3:7] = [1.0, 0.0, 0.0, 0.0]
+        spawn_x = spawn_y = spawn_yaw = 0.0
+        if (
+            self.stage3_mixed_spawn
+            and self.terrain_mode == "curriculum"
+            and self.curriculum_stage == 3
+        ):
+            spawn_kind = int(self.rng.choice(3, p=(0.50, 0.25, 0.25)))
+            if spawn_kind == 1:
+                spawn_x = float(self.rng.uniform(1.38, 1.52))
+                spawn_y = float(self.rng.uniform(-0.15, 0.15))
+                spawn_yaw = float(self.rng.uniform(-0.20, 0.20))
+            elif spawn_kind == 2:
+                spawn_x = float(self.rng.uniform(1.56, 1.64))
+                spawn_y = float(self.rng.uniform(-0.15, 0.15))
+                spawn_yaw = float(self.rng.uniform(-0.12, 0.12))
+        d.qpos[0:3] = [spawn_x, spawn_y, self.model.qpos0[2]]
+        d.qpos[3:7] = [math.cos(spawn_yaw / 2.0), 0.0, 0.0, math.sin(spawn_yaw / 2.0)]
+        self.episode_start_x[env_idx] = spawn_x
         # Khởi tạo góc khớp ban đầu quanh tư thế danh định đứng cân bằng (chùng gối nhẹ)
         nominal = getattr(self.cfg, "nominal_qpos", DEFAULT_NOMINAL_QPOS)
         d.qpos[7:15] = nominal + self.rng.uniform(-0.02, 0.02, size=self.action_dim)
@@ -971,6 +1012,7 @@ class ParallelSimRunner:
             self.cfg.JOINT_LIMITS["right_knee_pitch"][1],
         )
         d.qvel[:] = 0.0
+        self.last_stage3_commands[env_idx] = 0.0
 
         # Ngẫu nhiên hóa lệnh vận tốc mục tiêu [vx, vy, wz] (hoặc giữ đứng yên nếu stand_still)
         if self.stand_still:
@@ -1099,7 +1141,11 @@ class ParallelSimRunner:
         for i in indices:
             self.reset_env(i)
 
-        if self._nav_active():
+        if self._nav_active() and not (
+            self.terrain_mode == "curriculum"
+            and self.curriculum_stage == 3
+            and self._has_active_stairs()
+        ):
             self.update_nav_commands(env_indices=indices)
 
         return self.get_observations()
@@ -1851,7 +1897,7 @@ class ParallelSimRunner:
 
         delta_root_x_mean = float(np.mean(accepted_dx))
         standstill_time_mean = float(np.mean(self.standstill_time))
-        terminal_distances_x = root_x.copy()
+        terminal_distances_x = root_x - self.episode_start_x
 
         # Pre-impact fall predictor update (updates limp gain scaling for next control step)
         if self.enable_limp_fall:
@@ -1875,8 +1921,11 @@ class ParallelSimRunner:
                 for i in np.where(dones)[0]:
                     if self.ep_promo_eligible[i]:
                         self.completed_ep_lens.append(int(self.episode_steps[i]))
-                        self.completed_distances_x.append(float(root_x[i]))
+                        self.completed_distances_x.append(float(terminal_distances_x[i]))
                         self.completed_distances_y.append(float(root_y[i]))
+                        self.completed_episode_outcomes.append(
+                            (float(self.episode_start_x[i]), float(root_x[i]), bool(fallen[i]))
+                        )
                         ep_clr = self._episode_swing_clearance(i, bool(active_walk[i]), curr_contact[i])
                         self.completed_swing_clearances.append(ep_clr)
                     next_obs[i] = self.reset_env(i)
@@ -1920,7 +1969,7 @@ class ParallelSimRunner:
             infos[i]["yaw_fallen"] = bool(yaw_fallen[i])
             infos[i]["tilt_fallen"] = bool(tilt_fallen[i])
             infos[i]["fallen"] = bool(fallen[i])
-            infos[i]["distance_x"] = float(root_x[i])
+            infos[i]["distance_x"] = float(terminal_distances_x[i])
             infos[i]["episode_distance_y"] = float(root_y[i])
             infos[i]["yaw"] = float(current_yaw[i])
             infos[i]["d_min"] = float(self.d_min[i]) if curr_d_min is not None else None
@@ -1941,12 +1990,15 @@ class ParallelSimRunner:
             for i in np.where(dones)[0]:
                 if self.ep_promo_eligible[i]:
                     self.completed_ep_lens.append(int(self.episode_steps[i]))
-                    self.completed_distances_x.append(float(root_x[i]))
+                    self.completed_distances_x.append(float(terminal_distances_x[i]))
                     self.completed_distances_y.append(float(root_y[i]))
+                    self.completed_episode_outcomes.append(
+                        (float(self.episode_start_x[i]), float(root_x[i]), bool(fallen[i]))
+                    )
                     ep_clr = self._episode_swing_clearance(i, bool(active_walk[i]), curr_contact[i])
                     self.completed_swing_clearances.append(ep_clr)
                 infos[i]["episode_length"] = int(self.episode_steps[i])
-                infos[i]["distance_x"] = float(root_x[i])
+                infos[i]["distance_x"] = float(terminal_distances_x[i])
                 infos[i]["episode_distance_y"] = float(root_y[i])
                 infos[i]["terminal_obs"] = next_obs[i].copy()
                 infos[i]["terminal_critic_obs"] = self.get_privileged_obs(raw_obs=next_obs[i:i+1], env_indices=[i])[0]
@@ -1969,10 +2021,10 @@ class ParallelSimRunner:
         return float(self.episode_steps.mean())
 
     def get_mean_distance_x(self) -> float:
-        """Return average forward distance along X from completed episodes window (or current positions if empty)."""
+        """Return episode-relative X progress from completed episodes or current episodes."""
         if len(self.completed_distances_x) > 0:
             return float(np.mean(self.completed_distances_x))
-        return float(np.mean([d.qpos[0] for d in self.datas]))
+        return float(np.mean([d.qpos[0] - self.episode_start_x[i] for i, d in enumerate(self.datas)]))
 
     def get_mean_distance_y(self) -> float:
         """Return average lateral distance along Y from completed episodes window (or current positions if empty)."""
@@ -2003,7 +2055,29 @@ class ParallelSimRunner:
         return 0.0
 
     def get_success_rate(self, min_dist: float = 1.5) -> float:
-        """Return proportion of completed episodes that achieved at least min_dist along X."""
+        """Stage 3 Succ is eligible x0<=0.01 episodes surviving to x>=2.20 and delta-X>=min_dist."""
+        if (
+            self.terrain_mode == "curriculum"
+            and self.curriculum_stage == 3
+            and self._has_active_stairs()
+        ):
+            full_course = [
+                (start_x, end_x, fallen)
+                for start_x, end_x, fallen in self.completed_episode_outcomes
+                if start_x <= 0.01
+            ]
+            if not full_course:
+                return 0.0
+            return float(
+                np.mean(
+                    [
+                        (not fallen)
+                        and end_x >= 2.20
+                        and end_x - start_x >= float(min_dist)
+                        for start_x, end_x, fallen in full_course
+                    ]
+                )
+            )
         if len(self.completed_distances_x) > 0:
             return float(sum(1 for d in self.completed_distances_x if d >= min_dist) / len(self.completed_distances_x))
         if self.num_envs == 0:

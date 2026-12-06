@@ -604,6 +604,40 @@ def test_train_ppo_resume_preserves_timesteps_iterations_and_target_latest(tmp_p
     assert res2["iterations"] == 2
 
 
+def test_resume_can_restore_minimum_exploration_std_and_reset_adam(tmp_path):
+    from tools.train.train_ppo import train_ppo
+
+    path = tmp_path / "rejuvenated_ppo.pt"
+    options = dict(
+        model_path="src/robot/cyberduck_v2.xml",
+        num_envs=1,
+        rollout_steps=2,
+        mini_batch_size=2,
+        max_iterations=1,
+        num_epochs=1,
+        save_path=path,
+        device="cpu",
+        verbose=False,
+        terrain_mode="flat",
+    )
+    train_ppo(**options)
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    checkpoint["model_state_dict"]["log_std"].fill_(math.log(0.05))
+    torch.save(checkpoint, path)
+
+    train_ppo(
+        **options,
+        resume=True,
+        min_resume_std=0.14,
+        reset_optimizer_on_resume=True,
+        target_kl=0.0,
+    )
+    resumed = torch.load(path, map_location="cpu", weights_only=False)
+    assert torch.exp(resumed["model_state_dict"]["log_std"]).min().item() >= 0.14 - 1e-6
+    optimizer_steps = [int(state["step"].item()) for state in resumed["optimizer_state_dict"]["state"].values()]
+    assert optimizer_steps and max(optimizer_steps) == 1
+
+
 def test_duck_train_v2_resume_prefers_ppo_over_best(monkeypatch):
     """Verify duck.py train --target v2 --resume prefers cyberduck_v2_ppo.pt over _best.pt."""
     import duck
@@ -1893,12 +1927,127 @@ def test_ppo_deterministic_evaluation_horizon_contract():
     protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True)
     assert protocol["version"] == 3
     assert protocol["max_steps"] == 500
+    stage3_protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=3)
+    assert stage3_protocol["version"] == 4
+    assert stage3_protocol["max_steps"] == 900
+    assert ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=2)["max_steps"] == 500
+    assert ppo.evaluate_deterministic_rollout.__defaults__[2] == 500
     assert inspect.signature(ppo.evaluate_deterministic_rollout).parameters["max_steps"].default == 500
     tree = ast.parse(inspect.getsource(ppo.train_ppo))
     evaluation_calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
                         and isinstance(node.func, ast.Name) and node.func.id == "evaluate_deterministic_rollout"]
     assert len(evaluation_calls) == 1
-    assert next(kw.value.value for kw in evaluation_calls[0].keywords if kw.arg == "max_steps") == 500
+    assert next(kw.value.func.id for kw in evaluation_calls[0].keywords if kw.arg == "max_steps") == "deterministic_eval_horizon"
+
+
+def test_stage3_longer_eval_replaces_short_horizon_best_baseline():
+    import tools.train.train_ppo as ppo
+
+    current = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=3)
+    previous_protocol = {**current, "version": 3, "max_steps": 500}
+    previous = {"stage": 3, "det_distance_x": 1.8, "det_reward": 2.0, "protocol": previous_protocol}
+    candidate = {"stage": 3, "det_distance_x": 2.2, "det_reward": 1.0, "protocol": current}
+    assert ppo.select_deterministic_candidate(candidate, previous) == (True, "extended_stage3_evaluation_horizon")
+
+    incompatible = {**candidate, "protocol": {**current, "obs_dim": 42}}
+    assert ppo.select_deterministic_candidate(incompatible, previous) == (False, "incompatible_evaluation_protocol")
+
+
+def test_stage3_train_and_eval_runners_use_mixed_spawns_and_900_step_horizon(monkeypatch, tmp_path):
+    import tools.train.train_ppo as ppo
+
+    created = []
+    original_runner = ppo.ParallelSimRunner
+
+    class RunnerSpy(original_runner):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append((kwargs.get("stage3_mixed_spawn", False), self.max_episode_steps))
+
+    eval_calls = []
+    monkeypatch.setattr(ppo, "ParallelSimRunner", RunnerSpy)
+    monkeypatch.setattr(
+        ppo,
+        "evaluate_deterministic_rollout",
+        lambda **kwargs: (eval_calls.append(kwargs) or (0.3, 1.0)),
+    )
+    result = ppo.train_ppo(
+        model_path="src/robot/cyberduck_v2.xml",
+        num_envs=1,
+        rollout_steps=2,
+        mini_batch_size=2,
+        max_iterations=1,
+        num_epochs=1,
+        start_stage=3,
+        terrain_mode="curriculum",
+        save_path=tmp_path / "stage3_ppo.pt",
+        best_save_path=tmp_path / "stage3_best.pt",
+        device="cpu",
+        verbose=False,
+    )
+    assert result["success"]
+    assert created == [(True, 900), (False, 900)]
+    assert eval_calls[0]["max_steps"] == 900
+    assert result["metrics"]["evaluation_protocol"]["max_steps"] == 900
+
+
+def test_stage3_deterministic_eval_default_extends_reused_runner_timeout(monkeypatch):
+    import tools.train.train_ppo as ppo
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(
+        model_path="src/robot/cyberduck_v2.xml",
+        num_envs=1,
+        stage=3,
+        terrain_mode="curriculum",
+        max_episode_steps=500,
+        num_threads=1,
+    )
+    try:
+        seen_horizons = []
+        monkeypatch.setattr(runner, "reset", lambda: np.zeros((1, 37), dtype=np.float32))
+        monkeypatch.setattr(runner, "_nav_active", lambda: True)
+
+        def finish_episode(actions):
+            seen_horizons.append(runner.max_episode_steps)
+            info = {"terminal_distances_x": np.array([2.2], dtype=np.float32)}
+            return (
+                np.zeros((1, 37), dtype=np.float32),
+                np.zeros(1, dtype=np.float32),
+                np.ones(1, dtype=bool),
+                info,
+            )
+
+        monkeypatch.setattr(runner, "step_arrays", finish_episode)
+        model = ppo.ActorCritic(obs_dim=37, action_dim=8, hidden_dim=32, critic_obs_dim=48)
+        rms = ppo.RunningMeanStd(shape=37)
+        ppo.evaluate_deterministic_rollout(
+            model=model,
+            obs_rms=rms,
+            model_path="src/robot/cyberduck_v2.xml",
+            stage=3,
+            terrain_mode="curriculum",
+            eval_runner=runner,
+            num_episodes=1,
+            commands=[0.22],
+            seeds=[0],
+        )
+        assert seen_horizons == [900]
+    finally:
+        runner.close()
+
+
+def test_cli_can_disable_stage3_mixed_spawns(monkeypatch):
+    import tools.train.train_ppo as ppo
+
+    captured = []
+    monkeypatch.setattr(ppo, "train_ppo", lambda **kwargs: captured.append(kwargs))
+    monkeypatch.setattr(sys, "argv", ["train_ppo.py"])
+    ppo.main()
+    assert captured[-1]["stage3_mixed_spawn"] is True
+    monkeypatch.setattr(sys, "argv", ["train_ppo.py", "--no-stage3-mixed-spawn"])
+    ppo.main()
+    assert captured[-1]["stage3_mixed_spawn"] is False
 
 
 def test_deterministic_rollout_keeps_stage1_guided_commands_closed_loop():

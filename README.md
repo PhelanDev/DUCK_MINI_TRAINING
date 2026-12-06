@@ -149,10 +149,11 @@ Notes for importing and training the robot in Isaac Sim or Isaac Lab are in [doc
 
 ## Current status
 
-- Branch and state: `main` at code commit `5317b516` and handover commit `763f4163`, with MG996R CAD synced to MJCF and URDF at `1.263 kg`, `0.202 m` base height, and a `37`-dim actor / `48`-dim critic control contract at `50 Hz`; no GPU-trained V2 `.pt` checkpoint or release anchor tag exists yet.
-- Completed work: fixed RL training and simulation audit bugs, hardened fail-closed runtime safety for Raspberry Pi and Dual ESP32-S3, enclosed the `head_front` helmet cheeks over `head_pitch` yokes, widened the backpack wire harness portal, cleared CAD assembly interference and DfAM wall-thickness checks, added `ActiveHeadScanner` and `SSD1309Display`, and migrated the stack to the `head_tof` single rangefinder and 37-dim observation layout.
-- Verification: `628 passed` across `tests/robot`, `tests/sim`, and `tests/hardware`; `194 passed` across `tests/cad --run-slow`; `python duck.py train --dry-run` and `python duck.py verify` both exit `0`.
-- Next step: run full GPU training through `pretrain_bc.py`, Asymmetric PPO, and ELU FastSAC under the 37-dim contract, then print, assemble, and bench-test the MG996R hardware before tagging a validated V2 checkpoint.
+- Branch and state: `wip/stage3-architecture` at base HEAD `69e329ec`; changes remain uncommitted, and `src/robot/cyberduck_v2.xml` plus `duck.py` are unchanged.
+- Completed work: Stage 3 now uses continuous steering, a smooth lane/edge controller, command slew limits, opt-in mixed training spawns, spawn-relative distance and survival-based stair success, a pivot penalty, 900-step evaluation, and optional resume exploration/optimizer recovery.
+- Control probe: the same 12,960-sample explicit grid changed from HEAD `max |Δvx|=0.212499991`, `max |Δwz|=1.100000024`, `325` turn reversals, `64` slams to `0.029800005`, `0.119000018`, `291`, and `0`.
+- Verification: `948 passed`; model verification passed 1,000 physics steps; Isaac asset verification passed with `37D/48D`; 128-env MuJoCo spawn probe had zero stair/pillar contacts and zero first-step falls. The CLI resume smoke passed; it does not establish learned stair traversal.
+- Next step: resume the Dat234 `cyberduck_v2_full_v2_ppo.pt` on the training machine with the exploration floor and fresh Adam state, then measure full-physics stair traversal and held-out layouts.
 
 ## License
 

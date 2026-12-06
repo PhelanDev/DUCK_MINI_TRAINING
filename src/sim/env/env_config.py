@@ -206,6 +206,7 @@ class MicroDuck8DoFConfig:
             "alive_bonus": 0.05,
             "fall_penalty": -15.0,
             "standstill_penalty": -0.5,
+            "stage3_pivot_penalty": -4.0,
             "feet_air_time": 4.0,
             "emotion_tracking": 0.5,
             "sitting_pose": 2.0,
@@ -1143,6 +1144,22 @@ def compute_rewards(
     else:
         r_stair_speed_match = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
 
+    if curriculum_stairs_active:
+        if is_batch:
+            r_stage3_pivot = (
+                (cmd_x <= np.float32(0.05))
+                & (np.abs(cmd_yaw_rate) > np.float32(0.05))
+                & (vel_x < np.float32(0.05))
+            ).astype(np.float32)
+        else:
+            r_stage3_pivot = float(
+                cmd_x <= np.float32(0.05)
+                and abs(float(cmd_yaw_rate)) > np.float32(0.05)
+                and vel_x < np.float32(0.05)
+            )
+    else:
+        r_stage3_pivot = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
+
     # 10. Stair ascent elevation reward (x >= stair_start_x)
     if root_x is not None and root_z is not None:
         rx = np.asarray(root_x, dtype=np.float32)
@@ -1430,6 +1447,7 @@ def compute_rewards(
         "w_centering": weights.get("w_centering", 1.5) * r_centering if (terrain_mode == "stairs" or stair_corridor_half_w is not None) else zero_val,
         "stair_ascent": weights.get("stair_ascent", 0.0) * r_stair_ascent,
         "stair_speed_match": r_stair_speed_match if curriculum_stairs_active else zero_val,
+        "stage3_pivot_penalty": weights.get("stage3_pivot_penalty", -4.0) * r_stage3_pivot,
         "alive_bonus": weights.get("alive_bonus", 0.05) * r_alive,
         "standstill_penalty": weights.get("standstill_penalty", -0.5) * r_standstill,
         "double_support_penalty": weights.get("double_support_penalty", -1.2) * r_double_support,

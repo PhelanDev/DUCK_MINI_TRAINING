@@ -398,12 +398,20 @@ def apply_timeout_bootstrap(
     return out
 
 
-def deterministic_eval_protocol(model_path, terrain_mode, obs_dim, squash_actions, max_action_delay: int = 0):
+def deterministic_eval_horizon(stage: int, terrain_mode: str) -> int:
+    return 900 if terrain_mode == "curriculum" and int(stage) == 3 else 500
+
+
+def deterministic_eval_protocol(
+    model_path, terrain_mode, obs_dim, squash_actions, max_action_delay: int = 0, stage: int = 0
+):
     """Identity of the fixed benchmark used for walking checkpoint selection."""
     path = Path(model_path).resolve()
     return {
-        "version": 3, "commands": [0.18, 0.22, 0.25], "seeds": [0, 1, 2],
-        "friction": 1.2, "max_steps": 500, "control_dt": 0.02,
+        "version": 4 if terrain_mode == "curriculum" and int(stage) == 3 else 3,
+        "commands": [0.18, 0.22, 0.25], "seeds": [0, 1, 2],
+        "friction": 1.2, "max_steps": deterministic_eval_horizon(stage, terrain_mode),
+        "control_dt": 0.02,
         "model_path": path.relative_to(REPO_ROOT).as_posix() if path.is_relative_to(REPO_ROOT) else str(path),
         "terrain_mode": terrain_mode, "obs_dim": obs_dim,
         "squash_actions": bool(squash_actions), "mode": "walk",
@@ -419,12 +427,23 @@ def select_deterministic_candidate(candidate, previous):
         return False, "below_walking_threshold"
     if previous is None:
         return True, "first_qualified_candidate"
-    if previous["protocol"] != candidate["protocol"]:
-        return False, "incompatible_evaluation_protocol"
     if candidate["stage"] < previous["stage"]:
         return False, "lower_stage"
     if candidate["stage"] > previous["stage"]:
         return True, "qualified_higher_stage"
+    if previous["protocol"] != candidate["protocol"]:
+        old_protocol, new_protocol = previous["protocol"], candidate["protocol"]
+        old_comparable = {k: v for k, v in old_protocol.items() if k not in ("version", "max_steps")}
+        new_comparable = {k: v for k, v in new_protocol.items() if k not in ("version", "max_steps")}
+        if not (
+            candidate["stage"] == 3
+            and new_protocol.get("terrain_mode") == "curriculum"
+            and new_protocol.get("max_steps") == 900
+            and old_protocol.get("max_steps") == 500
+            and old_comparable == new_comparable
+        ):
+            return False, "incompatible_evaluation_protocol"
+        return True, "extended_stage3_evaluation_horizon"
     improved = (candidate["det_distance_x"], candidate["det_reward"]) > (
         previous["det_distance_x"], previous["det_reward"])
     return improved, "deterministic_improvement" if improved else "no_deterministic_improvement"
@@ -449,6 +468,8 @@ def evaluate_deterministic_rollout(
     """Mean final displacement and mean episode step reward on fixed resets."""
     if num_episodes < 1 or max_steps < 1:
         raise ValueError("Evaluation requires positive episode and step counts")
+    if stage == 3 and terrain_mode == "curriculum" and max_steps == 500:
+        max_steps = deterministic_eval_horizon(stage, terrain_mode)
     commands = list(commands) if commands is not None else (
         [float(cmd_vx)] * num_episodes if cmd_vx is not None else
         [0.18, 0.22, 0.25] if num_episodes == 3 else [0.22] * num_episodes)
@@ -465,6 +486,8 @@ def evaluate_deterministic_rollout(
     )
     if runner.num_envs != 1:
         raise ValueError("Deterministic evaluation requires a dedicated single-env runner")
+    if hasattr(runner, "max_episode_steps"):
+        runner.max_episode_steps = max_steps
     prior_rng = runner.rng
     prior_friction = runner.friction_range
     was_training = model.training
@@ -641,6 +664,9 @@ def train_ppo(
     encoder_bias_rad: float = 0.0,
     imu_mount_max_rad: float = 0.0,
     delay_joint_vel_obs: bool = False,
+    stage3_mixed_spawn: bool = True,
+    min_resume_std: Optional[float] = None,
+    reset_optimizer_on_resume: bool = False,
 ) -> Dict[str, Any]:
     """Execute PPO training pipeline using ParallelSimRunner."""
     model_path = resolve_v2_model_path(model_path)
@@ -656,6 +682,15 @@ def train_ppo(
         else:
             device_str = device
     dev = torch.device(device_str)
+    if min_resume_std is not None:
+        if not resume:
+            raise ValueError("min_resume_std is only valid with resume=True")
+        if not math.isfinite(float(min_resume_std)) or float(min_resume_std) <= 0.0:
+            raise ValueError("min_resume_std must be finite and greater than zero")
+        if math.log(float(min_resume_std)) > float(max_log_std):
+            raise ValueError("min_resume_std exceeds max_log_std")
+    if reset_optimizer_on_resume and not resume:
+        raise ValueError("reset_optimizer_on_resume is only valid with resume=True")
 
     current_stage = int(start_stage)
     hold_count = 0
@@ -738,6 +773,7 @@ def train_ppo(
         stage=current_stage,
         terrain_mode=terrain_mode,
         max_episode_steps=(900 if terrain_mode == "curriculum" else 500),
+        stage3_mixed_spawn=stage3_mixed_spawn,
         stand_still=stand_first,
         friction_range=(friction_min, friction_max),
         randomize_pillars=randomize_pillars,
@@ -952,7 +988,7 @@ def train_ppo(
                     if "critic_state_dict" in ckpt:
                         model.critic.load_state_dict(ckpt["critic_state_dict"])
                     model_loaded = True
-                if "optimizer_state_dict" in ckpt and resume:
+                if "optimizer_state_dict" in ckpt and resume and not reset_optimizer_on_resume:
                     try:
                         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
                         optimizer_loaded = True
@@ -964,6 +1000,10 @@ def train_ppo(
                 current_stage = loaded_stage
                 runner.set_stage(current_stage)
             if resume:
+                if min_resume_std is not None:
+                    model.min_log_std = max(model.min_log_std, math.log(float(min_resume_std)))
+                    with torch.no_grad():
+                        model.log_std.data.clamp_(min=model.min_log_std, max=model.max_log_std)
                 loaded_iters = int(ckpt.get("iterations", 0))
                 total_timesteps = int(ckpt.get("total_timesteps", 0))
                 if "learning_rate" in ckpt:
@@ -1036,7 +1076,8 @@ def train_ppo(
     }
 
     eval_protocol = deterministic_eval_protocol(
-        sim_model_path, terrain_mode, obs_dim, model.squash_actions, max_action_delay=max_action_delay
+        sim_model_path, terrain_mode, obs_dim, model.squash_actions,
+        max_action_delay=max_action_delay, stage=current_stage,
     )
 
     def checkpoint_payload(iteration, stage, selection):
@@ -1383,17 +1424,30 @@ def train_ppo(
             if not dry_run and not rollout_standing and not allow_best_eval:
                 metrics["best_rejection_reason"] = "transfer_warmup"
             if not dry_run and not rollout_standing and allow_best_eval:
+                eval_protocol = deterministic_eval_protocol(
+                    sim_model_path,
+                    terrain_mode,
+                    obs_dim,
+                    model.squash_actions,
+                    max_action_delay=max_action_delay,
+                    stage=rollout_stage,
+                )
+                metrics["evaluation_protocol"] = dict(eval_protocol)
                 if eval_runner is None:
                     eval_runner = ParallelSimRunner(
                         model_path=str(sim_model_path), num_envs=1, decimation=10,
                         stage=rollout_stage, terrain_mode=terrain_mode, stand_still=False,
+                        max_episode_steps=deterministic_eval_horizon(rollout_stage, terrain_mode),
                         friction_range=(1.2, 1.2), randomize_pillars=False,
                         max_action_delay_steps=int(max_action_delay),
                         nav_goal_xy=(4.5, 0.0),
+                        stage3_mixed_spawn=False,
                     )
+                eval_runner.max_episode_steps = deterministic_eval_horizon(rollout_stage, terrain_mode)
                 det_x, det_reward = evaluate_deterministic_rollout(
                     model=model, obs_rms=obs_rms, model_path=sim_model_path,
-                    stage=rollout_stage, terrain_mode=terrain_mode, max_steps=500,
+                    stage=rollout_stage, terrain_mode=terrain_mode,
+                    max_steps=deterministic_eval_horizon(rollout_stage, terrain_mode),
                     device=dev, eval_runner=eval_runner, max_action_delay=int(max_action_delay),
                 )
                 metrics["det_distance_x"], metrics["det_reward"] = det_x, det_reward
@@ -1552,6 +1606,8 @@ def main():
     parser.add_argument("--start-stage", type=int, default=0, help="Initial terrain curriculum stage (0 to 3)")
     parser.add_argument("--hold-iters", type=int, default=6, help="Number of consecutive iterations required to advance stage (default: 6)")
     parser.add_argument("--resume", action="store_true", help="Resume training from existing save-path checkpoint")
+    parser.add_argument("--min-resume-std", type=float, default=None, help="Floor policy std when resuming a checkpoint")
+    parser.add_argument("--reset-optimizer-on-resume", action="store_true", help="Discard Adam state when resuming")
     parser.add_argument("--load-checkpoint", type=str, default=None, help="Path to checkpoint file to resume from")
     parser.add_argument("--terrain", type=str, choices=["curriculum", "flat", "stairs", "hurdles"], default="curriculum", help="Terrain mode: 'curriculum' (4 dedicated maps), 'flat', 'stairs', or 'hurdles' (default: curriculum)")
     parser.add_argument("--log-interval", type=int, default=50, help="Print training logs every N iterations (default: 50)")
@@ -1586,6 +1642,10 @@ def main():
     parser.add_argument("--encoder-bias-rad", type=float, default=0.0, help="Actor-only per-joint encoder zero offset std in radians (default: 0.0)")
     parser.add_argument("--imu-mount-max-rad", type=float, default=0.0, help="Actor-only randomized IMU mounting tilt bound in radians (default: 0.0)")
     parser.add_argument("--delay-joint-vel-obs", action="store_true", help="Apply 1-step Actor-only delay on joint velocity observations")
+    parser.add_argument(
+        "--stage3-mixed-spawn", action=argparse.BooleanOptionalAction, default=True,
+        help="Mix full-course, stair-approach, and pre-stair Stage 3 training starts",
+    )
 
     args = parser.parse_args()
 
@@ -1641,6 +1701,9 @@ def main():
         encoder_bias_rad=args.encoder_bias_rad,
         imu_mount_max_rad=args.imu_mount_max_rad,
         delay_joint_vel_obs=args.delay_joint_vel_obs,
+        stage3_mixed_spawn=args.stage3_mixed_spawn,
+        min_resume_std=args.min_resume_std,
+        reset_optimizer_on_resume=args.reset_optimizer_on_resume,
     )
 
 
