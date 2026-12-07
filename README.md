@@ -149,11 +149,10 @@ Notes for importing and training the robot in Isaac Sim or Isaac Lab are in [doc
 
 ## Current status
 
-- Branch and state: `wip/stage3-architecture` at base HEAD `69e329ec`; changes remain uncommitted, and `src/robot/cyberduck_v2.xml` plus `duck.py` are unchanged.
-- Completed work: Stage 3 now uses continuous steering, a smooth lane/edge controller, command slew limits, opt-in mixed training spawns, spawn-relative distance and survival-based stair success, a pivot penalty, 900-step evaluation, and optional resume exploration/optimizer recovery.
-- Control probe: the same 12,960-sample explicit grid changed from HEAD `max |Δvx|=0.212499991`, `max |Δwz|=1.100000024`, `325` turn reversals, `64` slams to `0.029800005`, `0.119000018`, `291`, and `0`.
-- Verification: `948 passed`; model verification passed 1,000 physics steps; Isaac asset verification passed with `37D/48D`; 128-env MuJoCo spawn probe had zero stair/pillar contacts and zero first-step falls. The CLI resume smoke passed; it does not establish learned stair traversal.
-- Next step: resume the Dat234 `cyberduck_v2_full_v2_ppo.pt` on the training machine with the exploration floor and fresh Adam state, then measure full-physics stair traversal and held-out layouts.
+- Branch and state: `wip/stage3-architecture` (following `3cefa1fb`); `src/robot/cyberduck_v2.xml` and `duck.py` are unchanged, and local checkpoints under `models/checkpoints/` remain untracked.
+- Completed work: Stage 3 deterministic evaluation now uses protocol `v5` with success-first then cleared-reward `best.pt` selection (migrating `v3`/`v4` baselines), adaptive KL LR braking at `1.5 * target_kl`, `--reset-optimizer-on-resume` LR clamping, `--snapshot-interval`, and `--pillar-refresh-interval`.
+- Benchmark and verification: offline Stage 3 1500-step randomized-pillar + DR eval measured `cyberduck_v2_ppo.pt` (iter 3100) at `21/24` (`87.5%`, `exit>=3.16m`) vs stale `cyberduck_v2_best.pt` (iter 1045) at `11/24` (`45.8%`); targeted PPO/pillar suite `243 passed`, full `tests/robot tests/sim tests/hardware` `1024 passed` plus `7 passed` layout contract with `safe.directory`, and `verify_model.py --steps 1000` passed.
+- Next step: back up `cyberduck_v2_ppo.pt` (iter 3100) and resume Stage 3 polish with `--reset-optimizer-on-resume --learning-rate 1.5e-4 --max-lr 2e-4 --target-kl 0.012 --snapshot-interval 100 --pillar-refresh-interval 5`.
 
 ## License
 

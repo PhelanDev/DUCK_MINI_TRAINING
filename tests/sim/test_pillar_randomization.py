@@ -428,6 +428,72 @@ def test_train_ppo_pillar_reset_cadence_is_relative_to_resume(ppo_reset_probe):
     _assert_reset_observations_rebuilt(probe.events)
 
 
+@pytest.mark.parametrize("interval", [1, 3])
+def test_train_ppo_custom_pillar_reset_cadence_survives_resume(ppo_reset_probe, interval):
+    probe = ppo_reset_probe
+    probe.run(max_iterations=2)
+    probe.events.clear()
+    probe.pillar_calls.clear()
+    probe.run(max_iterations=7, resume=True, pillar_refresh_interval=interval)
+    assert [event[1] for event in probe.events if event[0] == "reset"] == list(range(0, 7, interval))
+    assert all(in_reset for _, in_reset in probe.pillar_calls)
+    _assert_reset_observations_rebuilt(probe.events)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_deterministic_stage3_pillars_repeat_and_restore_even_on_failure(monkeypatch, fail):
+    import tools.train.train_ppo as ppo
+
+    runner = ppo.ParallelSimRunner(model_path=str(XML_V2), num_envs=1, stage=3,
+                                   randomize_pillars=True, pillar_density=0.65, pillar_jitter_xy=0.025)
+    try:
+        ppo.apply_stage(runner.model, 3)
+        nominal = runner.model.geom_pos.copy()
+        original_rng, original_friction = runner.rng, runner.friction_range
+        layouts, enabled = [], []
+        original_reset = runner.reset
+
+        def reset():
+            obs = original_reset()
+            enabled.append(runner.randomize_pillars_enabled)
+            layouts.append(runner.model.geom_pos.copy())
+            return obs
+
+        def step(actions):
+            if fail and len(layouts) == 2:
+                raise RuntimeError("evaluation failed on randomized layout")
+            return np.zeros((1, 37)), np.ones(1), np.ones(1, dtype=bool), {
+                "terminal_distances_x": np.array([2.4]), "time_outs": np.ones(1, dtype=bool)}
+
+        monkeypatch.setattr(runner, "reset", reset)
+        monkeypatch.setattr(runner, "step_arrays", step)
+        model = ppo.ActorCritic(obs_dim=37, action_dim=8, hidden_dim=16)
+        options = dict(model=model, obs_rms=ppo.RunningMeanStd(37), model_path=XML_V2,
+                       stage=3, max_steps=2, eval_runner=runner, return_details=True,
+                       randomize_pillars=True, pillar_density=0.8, pillar_jitter=0.04)
+        if fail:
+            with pytest.raises(RuntimeError, match="evaluation failed"):
+                ppo.evaluate_deterministic_rollout(**options)
+            assert enabled == [False, True]
+        else:
+            first = ppo.evaluate_deterministic_rollout(**options)
+            second = ppo.evaluate_deterministic_rollout(**options)
+            assert first == second
+            assert first[2] == {"det_survival_rate": 1.0, "det_success_rate": 1.0}
+            assert enabled == [False, True, True] * 2
+            for left, right in zip(layouts[:3], layouts[3:]):
+                np.testing.assert_array_equal(left, right)
+            np.testing.assert_array_equal(layouts[0], nominal)
+            assert not np.array_equal(layouts[1], nominal)
+            assert not np.array_equal(layouts[1], layouts[2])
+        assert runner.randomize_pillars_enabled is True
+        assert runner.pillar_density == 0.65 and runner.pillar_jitter_xy == 0.025
+        assert runner.rng is original_rng and runner.friction_range == original_friction and model.training
+        np.testing.assert_array_equal(runner.model.geom_pos, nominal)
+    finally:
+        runner.close()
+
+
 def test_train_ppo_pillar_stage_promotion_resets_and_rebuilds(ppo_reset_probe, monkeypatch):
     import tools.train.train_ppo as ppo
 

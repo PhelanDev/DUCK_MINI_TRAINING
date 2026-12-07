@@ -7,6 +7,7 @@ foot contacts, and 5-ray LiDAR rangefinders) and 8-DOF joint position actuation.
 
 from pathlib import Path
 import argparse
+import inspect
 import math
 import os
 import pickle
@@ -403,12 +404,14 @@ def deterministic_eval_horizon(stage: int, terrain_mode: str) -> int:
 
 
 def deterministic_eval_protocol(
-    model_path, terrain_mode, obs_dim, squash_actions, max_action_delay: int = 0, stage: int = 0
+    model_path, terrain_mode, obs_dim, squash_actions, max_action_delay: int = 0, stage: int = 0,
+    randomize_pillars: bool = False, pillar_density: float = 1.0, pillar_jitter: float = 0.06,
 ):
     """Identity of the fixed benchmark used for walking checkpoint selection."""
     path = Path(model_path).resolve()
-    return {
-        "version": 4 if terrain_mode == "curriculum" and int(stage) == 3 else 3,
+    stage3 = terrain_mode == "curriculum" and int(stage) == 3
+    protocol = {
+        "version": 5 if stage3 else 3,
         "commands": [0.18, 0.22, 0.25], "seeds": [0, 1, 2],
         "friction": 1.2, "max_steps": deterministic_eval_horizon(stage, terrain_mode),
         "control_dt": 0.02,
@@ -417,6 +420,19 @@ def deterministic_eval_protocol(
         "squash_actions": bool(squash_actions), "mode": "walk",
         "max_action_delay": int(max_action_delay),
     }
+    if stage3:
+        protocol["stage3_selection"] = "success_then_reward_at_2.2m"
+        if randomize_pillars:
+            protocol.update(randomize_pillars=True, pillar_density=float(pillar_density),
+                            pillar_jitter=float(pillar_jitter))
+    return protocol
+
+
+def _stage3_selection_key(record):
+    success = record.get("det_success_rate")
+    success = float(success) if success is not None and math.isfinite(float(success)) else 0.0
+    distance, reward = float(record["det_distance_x"]), float(record["det_reward"])
+    return (success, 1, reward, distance) if distance >= 2.20 else (success, 0, distance, reward)
 
 
 def select_deterministic_candidate(candidate, previous):
@@ -433,19 +449,27 @@ def select_deterministic_candidate(candidate, previous):
         return True, "qualified_higher_stage"
     if previous["protocol"] != candidate["protocol"]:
         old_protocol, new_protocol = previous["protocol"], candidate["protocol"]
-        old_comparable = {k: v for k, v in old_protocol.items() if k not in ("version", "max_steps")}
-        new_comparable = {k: v for k, v in new_protocol.items() if k not in ("version", "max_steps")}
+        migration_fields = {"version", "max_steps", "stage3_selection",
+                            "randomize_pillars", "pillar_density", "pillar_jitter"}
+        old_comparable = {k: v for k, v in old_protocol.items() if k not in migration_fields}
+        new_comparable = {k: v for k, v in new_protocol.items() if k not in migration_fields}
         if not (
             candidate["stage"] == 3
             and new_protocol.get("terrain_mode") == "curriculum"
+            and old_protocol.get("version", 0) < 5 <= new_protocol.get("version", 0)
             and new_protocol.get("max_steps") == 900
-            and old_protocol.get("max_steps") == 500
+            and old_protocol.get("max_steps") in (500, 900)
             and old_comparable == new_comparable
         ):
             return False, "incompatible_evaluation_protocol"
-        return True, "extended_stage3_evaluation_horizon"
-    improved = (candidate["det_distance_x"], candidate["det_reward"]) > (
-        previous["det_distance_x"], previous["det_reward"])
+        return True, ("extended_stage3_evaluation_horizon" if old_protocol["max_steps"] == 500
+                      else "upgraded_stage3_selection_protocol")
+    if (candidate["stage"] == 3 and candidate["protocol"].get("terrain_mode") == "curriculum"
+            and candidate["protocol"].get("version", 0) >= 5):
+        improved = _stage3_selection_key(candidate) > _stage3_selection_key(previous)
+    else:
+        improved = (candidate["det_distance_x"], candidate["det_reward"]) > (
+            previous["det_distance_x"], previous["det_reward"])
     return improved, "deterministic_improvement" if improved else "no_deterministic_improvement"
 
 
@@ -464,8 +488,13 @@ def evaluate_deterministic_rollout(
     commands: Optional[List[float]] = None,
     seeds: Optional[List[int]] = None,
     max_action_delay: int = 0,
-) -> Tuple[float, float]:
-    """Mean final displacement and mean episode step reward on fixed resets."""
+    *,
+    return_details: bool = False,
+    randomize_pillars: bool = False,
+    pillar_density: float = 1.0,
+    pillar_jitter: float = 0.06,
+) -> Union[Tuple[float, float], Tuple[float, float, Dict[str, float]]]:
+    """Mean displacement and step reward, optionally with survival and goal success rates."""
     if num_episodes < 1 or max_steps < 1:
         raise ValueError("Evaluation requires positive episode and step counts")
     if stage == 3 and terrain_mode == "curriculum" and max_steps == 500:
@@ -490,6 +519,13 @@ def evaluate_deterministic_rollout(
         runner.max_episode_steps = max_steps
     prior_rng = runner.rng
     prior_friction = runner.friction_range
+    manage_pillars = (stage == 3 and terrain_mode == "curriculum"
+                      and hasattr(runner, "randomize_pillars_enabled"))
+    prior_pillar_settings = {
+        name: getattr(runner, name) for name in
+        ("randomize_pillars_enabled", "pillar_density", "pillar_jitter_xy")
+        if manage_pillars
+    }
     was_training = model.training
     model.eval()
     try:
@@ -497,9 +533,15 @@ def evaluate_deterministic_rollout(
             runner.set_stage(stage)
         runner.stand_still = bool(stand_still)
         runner.friction_range = (1.2, 1.2)
-        distances, episode_rewards = [], []
+        distances, episode_rewards, survivals, successes = [], [], [], []
         for command, seed in zip(commands, seeds):
             runner.rng = np.random.default_rng(seed)
+            if manage_pillars:
+                runner.randomize_pillars_enabled = bool(randomize_pillars and seed != 0)
+                runner.pillar_density = float(pillar_density)
+                runner.pillar_jitter_xy = float(pillar_jitter)
+                if not runner.randomize_pillars_enabled:
+                    apply_stage(runner.model, stage)
             obs_raw = runner.reset()
             nav_active = callable(getattr(runner, "_nav_active", None)) and bool(runner._nav_active())
             guided_curriculum = (not stand_still) and (not nav_active) and (getattr(runner, "terrain_mode", "") == "curriculum") and hasattr(runner, "ep_guided_straight")
@@ -514,6 +556,7 @@ def evaluate_deterministic_rollout(
                 obs_raw[0] = runner._extract_obs(0)
             start_x = float(runner.datas[0].qpos[0])
             end_x, total_reward, steps_run = start_x, 0.0, 0
+            survived_ep = True
             for _ in range(max_steps):
                 obs_t = torch.as_tensor(obs_rms.normalize(obs_raw), dtype=torch.float32, device=device)
                 with torch.no_grad():
@@ -524,8 +567,9 @@ def evaluate_deterministic_rollout(
                 total_reward += float(rewards[0])
                 steps_run += 1
                 if bool(dones[0]):
-                    # Terminal coordinates must be captured before the runner auto-reset.
-                    end_x = float(info["terminal_distances_x"][0])
+                    # Terminal progress is episode-relative; qpos has already auto-reset.
+                    end_x = start_x + float(info["terminal_distances_x"][0])
+                    survived_ep = bool(info.get("time_outs", [False])[0])
                     break
                 end_x = float(runner.datas[0].qpos[0])
                 if guided_curriculum:
@@ -537,11 +581,22 @@ def evaluate_deterministic_rollout(
                     obs_raw[0] = runner._extract_obs(0)
             distances.append(end_x - start_x)
             episode_rewards.append(total_reward / steps_run)
-        return float(np.mean(distances)), float(np.mean(episode_rewards))
+            survivals.append(survived_ep)
+            successes.append(stage == 3 and terrain_mode == "curriculum" and survived_ep
+                             and end_x >= 2.20 and end_x - start_x >= STAGE_MIN_DISTANCE_X[3])
+        result = float(np.mean(distances)), float(np.mean(episode_rewards))
+        if return_details:
+            return (*result, {"det_survival_rate": float(np.mean(survivals)),
+                              "det_success_rate": float(np.mean(successes))})
+        return result
     finally:
         runner.rng = prior_rng
         runner.friction_range = prior_friction
         model.train(was_training)
+        if manage_pillars:
+            for name, value in prior_pillar_settings.items():
+                setattr(runner, name, value)
+            apply_stage(runner.model, stage)
         if owns_runner:
             runner.close()
 
@@ -667,9 +722,15 @@ def train_ppo(
     stage3_mixed_spawn: bool = True,
     min_resume_std: Optional[float] = None,
     reset_optimizer_on_resume: bool = False,
+    snapshot_interval: int = 0,
+    pillar_refresh_interval: int = 20,
 ) -> Dict[str, Any]:
     """Execute PPO training pipeline using ParallelSimRunner."""
     model_path = resolve_v2_model_path(model_path)
+    if int(snapshot_interval) < 0:
+        raise ValueError("snapshot_interval must be >= 0")
+    if int(pillar_refresh_interval) < 1:
+        raise ValueError("pillar_refresh_interval must be >= 1")
     if squash_actions is not None and type(squash_actions) is not bool:
         raise ValueError("squash_actions must be boolean")
     if device is None:
@@ -1006,7 +1067,14 @@ def train_ppo(
                         model.log_std.data.clamp_(min=model.min_log_std, max=model.max_log_std)
                 loaded_iters = int(ckpt.get("iterations", 0))
                 total_timesteps = int(ckpt.get("total_timesteps", 0))
-                if "learning_rate" in ckpt:
+                if reset_optimizer_on_resume:
+                    current_lr = float(learning_rate)
+                    if ("learning_rate" in ckpt and math.isfinite(float(ckpt["learning_rate"]))
+                            and float(ckpt["learning_rate"]) > 0):
+                        current_lr = min(current_lr, float(ckpt["learning_rate"]))
+                    if target_kl > 0:
+                        current_lr = min(max_lr, max(min_lr, current_lr))
+                elif "learning_rate" in ckpt:
                     current_lr = float(ckpt["learning_rate"])
                     if target_kl > 0:
                         current_lr = min(max_lr, max(min_lr, current_lr))
@@ -1078,6 +1146,7 @@ def train_ppo(
     eval_protocol = deterministic_eval_protocol(
         sim_model_path, terrain_mode, obs_dim, model.squash_actions,
         max_action_delay=max_action_delay, stage=current_stage,
+        randomize_pillars=randomize_pillars, pillar_density=pillar_density, pillar_jitter=pillar_jitter,
     )
 
     def checkpoint_payload(iteration, stage, selection):
@@ -1107,7 +1176,7 @@ def train_ppo(
 
             # Refresh pillar layouts only at full episode boundaries.
             runner.randomize_dynamics()
-            if (iteration > start_iteration and (iteration - start_iteration) % 20 == 0
+            if (iteration > start_iteration and (iteration - start_iteration) % pillar_refresh_interval == 0
                     and randomize_pillars and runner._has_active_obstacles()):
                 current_obs_raw = runner.reset()
                 current_critic_raw = get_runner_critic_obs(raw_obs=current_obs_raw)
@@ -1351,7 +1420,7 @@ def train_ppo(
 
             if target_kl > 0 and update_count > 0:
                 iter_mean_kl = total_kl_sum / update_count
-                if iter_mean_kl > target_kl * 2.0:
+                if iter_mean_kl > target_kl * 1.5:
                     current_lr = max(min_lr, active_lr / 1.5)
                 elif 0.0 < iter_mean_kl < target_kl * 0.5:
                     current_lr = min(max_lr, active_lr * 1.5)
@@ -1418,6 +1487,7 @@ def train_ppo(
             metrics["evaluation_mode"] = "stand" if rollout_standing else "walk"
             metrics["evaluation_protocol"] = dict(eval_protocol)
             metrics["det_distance_x"] = metrics["det_reward"] = None
+            metrics["det_success_rate"] = metrics["det_survival_rate"] = None
             metrics["best_rejection_reason"] = "dry_run" if dry_run else "standing_rollout"
             allow_best_eval = not (transfer_loaded and iteration == start_iteration
                                    and total_target_iters > start_iteration)
@@ -1431,6 +1501,8 @@ def train_ppo(
                     model.squash_actions,
                     max_action_delay=max_action_delay,
                     stage=rollout_stage,
+                    randomize_pillars=randomize_pillars,
+                    pillar_density=pillar_density, pillar_jitter=pillar_jitter,
                 )
                 metrics["evaluation_protocol"] = dict(eval_protocol)
                 if eval_runner is None:
@@ -1444,17 +1516,34 @@ def train_ppo(
                         stage3_mixed_spawn=False,
                     )
                 eval_runner.max_episode_steps = deterministic_eval_horizon(rollout_stage, terrain_mode)
-                det_x, det_reward = evaluate_deterministic_rollout(
+                eval_parameters = inspect.signature(evaluate_deterministic_rollout).parameters
+                accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in eval_parameters.values())
+                eval_kwargs = {
+                    key: value for key, value in {
+                        "randomize_pillars": randomize_pillars and rollout_stage == 3 and terrain_mode == "curriculum",
+                        "pillar_density": pillar_density, "pillar_jitter": pillar_jitter,
+                    }.items() if key in eval_parameters or accepts_kwargs
+                }
+                if "return_details" in eval_parameters:
+                    eval_kwargs["return_details"] = True
+                eval_result = evaluate_deterministic_rollout(
                     model=model, obs_rms=obs_rms, model_path=sim_model_path,
                     stage=rollout_stage, terrain_mode=terrain_mode,
                     max_steps=deterministic_eval_horizon(rollout_stage, terrain_mode),
                     device=dev, eval_runner=eval_runner, max_action_delay=int(max_action_delay),
+                    **eval_kwargs,
                 )
+                det_x, det_reward = eval_result[:2]
+                det_details = eval_result[2] if len(eval_result) == 3 else {}
                 metrics["det_distance_x"], metrics["det_reward"] = det_x, det_reward
+                for key in ("det_success_rate", "det_survival_rate"):
+                    metrics[key] = det_details.get(key)
                 candidate = {
                     "stage": rollout_stage, "iteration": iteration, "protocol": dict(eval_protocol),
                     "det_distance_x": float(det_x) if det_x is not None else float("nan"),
                     "det_reward": float(det_reward) if det_reward is not None else float("nan"),
+                    "det_success_rate": metrics["det_success_rate"],
+                    "det_survival_rate": metrics["det_survival_rate"],
                     "mean_reward": metrics["mean_reward"], "mean_distance_x": metrics["mean_distance_x"],
                 }
                 accepted, reason = select_deterministic_candidate(candidate, best_record)
@@ -1538,6 +1627,8 @@ def train_ppo(
             if verbose and (iteration % print_interval == 0 or iteration == start_iteration or iteration == total_target_iters):
                 det_suffix = (f" | DetDistX: {metrics['det_distance_x']:.2f}m | DetRew: {metrics['det_reward']:+.3f}"
                               if metrics["det_distance_x"] is not None and metrics["det_reward"] is not None else "")
+                if metrics.get("det_success_rate") is not None:
+                    det_suffix += f" | DetSucc: {metrics['det_success_rate'] * 100:.0f}%"
                 print(f"[Iteration {iteration:04d}/{total_target_iters}] Stage: {current_stage} ({hold_count}/{hold_iters}) | "
                       f"EpLen: {mean_ep_len:.1f} | DistX: {mean_dist_x:.2f}m | Clr: {mean_swing_clr * 1000.0:.1f}mm | "
                       f"Reward: {metrics['mean_reward']:+.3f} | KL: {metrics['approx_kl']:.4f}"
@@ -1553,6 +1644,11 @@ def train_ppo(
                 _atomic_torch_save(ckpt, latest_save_path)
                 if verbose:
                     print(f"[PPO] Periodic checkpoint saved: {save_path.name} & {latest_save_path.name} (iter {iteration})")
+            if not dry_run and snapshot_interval > 0 and (iteration % snapshot_interval == 0):
+                snapshot_path = save_path.parent / f"{ckpt_prefix}_iter{iteration:04d}.pt"
+                _atomic_torch_save(checkpoint_payload(iteration, current_stage, best_record), snapshot_path)
+                if verbose:
+                    print(f"[PPO] Snapshot checkpoint saved: {snapshot_path.name} (iter {iteration})")
 
         # ------------------------------------------------------------------
         # Phase 4: Save Model Checkpoint
@@ -1612,6 +1708,7 @@ def main():
     parser.add_argument("--terrain", type=str, choices=["curriculum", "flat", "stairs", "hurdles"], default="curriculum", help="Terrain mode: 'curriculum' (4 dedicated maps), 'flat', 'stairs', or 'hurdles' (default: curriculum)")
     parser.add_argument("--log-interval", type=int, default=50, help="Print training logs every N iterations (default: 50)")
     parser.add_argument("--save-interval", type=int, default=250, help="Save periodic checkpoint every N iterations (default: 250)")
+    parser.add_argument("--snapshot-interval", type=int, default=0, help="Save numbered snapshots every N iterations (0 disables, default: 0)")
     parser.add_argument("--stand-first", action="store_true", help="Start training with zero velocity commands (stand still curriculum) until stable")
     parser.add_argument("--friction-min", type=float, default=1.1, help="Minimum floor friction for domain randomization (default: 1.1)")
     parser.add_argument("--friction-max", type=float, default=1.6, help="Maximum floor friction for domain randomization (default: 1.6)")
@@ -1623,6 +1720,7 @@ def main():
     parser.add_argument("--randomize-pillars", action="store_true", help="Enable randomizing slalom pillar selection and jitter per episode/iteration")
     parser.add_argument("--pillar-density", type=float, default=1.0, help="Fraction of slalom pillars kept active (default: 1.0)")
     parser.add_argument("--pillar-jitter", type=float, default=0.06, help="Maximum XY jitter applied to active slalom pillars in meters (default: 0.06)")
+    parser.add_argument("--pillar-refresh-interval", type=int, default=20, help="Refresh pillar layouts every N training iterations (default: 20)")
     parser.add_argument(
         "--squash-actions",
         action=argparse.BooleanOptionalAction,
@@ -1676,6 +1774,7 @@ def main():
         terrain_mode=args.terrain,
         log_interval=args.log_interval,
         save_interval=args.save_interval,
+        snapshot_interval=args.snapshot_interval,
         stand_first=args.stand_first,
         friction_min=args.friction_min,
         friction_max=args.friction_max,
@@ -1687,6 +1786,7 @@ def main():
         randomize_pillars=args.randomize_pillars,
         pillar_density=args.pillar_density,
         pillar_jitter=args.pillar_jitter,
+        pillar_refresh_interval=args.pillar_refresh_interval,
         squash_actions=args.squash_actions,
         symmetry_coef=args.symmetry_coef,
         max_action_delay=args.max_action_delay,

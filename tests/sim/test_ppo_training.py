@@ -1928,7 +1928,8 @@ def test_ppo_deterministic_evaluation_horizon_contract():
     assert protocol["version"] == 3
     assert protocol["max_steps"] == 500
     stage3_protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=3)
-    assert stage3_protocol["version"] == 4
+    assert stage3_protocol["version"] == 5
+    assert stage3_protocol["stage3_selection"] == "success_then_reward_at_2.2m"
     assert stage3_protocol["max_steps"] == 900
     assert ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=2)["max_steps"] == 500
     assert ppo.evaluate_deterministic_rollout.__defaults__[2] == 500
@@ -1951,6 +1952,228 @@ def test_stage3_longer_eval_replaces_short_horizon_best_baseline():
 
     incompatible = {**candidate, "protocol": {**current, "obs_dim": 42}}
     assert ppo.select_deterministic_candidate(incompatible, previous) == (False, "incompatible_evaluation_protocol")
+
+
+@pytest.mark.parametrize("terrain,stage", [("curriculum", 0), ("curriculum", 1),
+                                          ("curriculum", 2), ("stairs", 3), ("curriculum", 3)])
+def test_deterministic_protocol_pillar_settings_are_stage3_only(terrain, stage):
+    import tools.train.train_ppo as ppo
+
+    options = dict(model_path=ppo.DEFAULT_MODEL_PATH, terrain_mode=terrain, obs_dim=37,
+                   squash_actions=True, stage=stage)
+    nominal = ppo.deterministic_eval_protocol(**options)
+    randomized = ppo.deterministic_eval_protocol(
+        **options, randomize_pillars=True, pillar_density=0.8, pillar_jitter=0.04)
+    pillar_keys = {"randomize_pillars", "pillar_density", "pillar_jitter"}
+    assert not pillar_keys.intersection(nominal)
+    if terrain == "curriculum" and stage == 3:
+        assert randomized == dict(nominal, randomize_pillars=True, pillar_density=0.8, pillar_jitter=0.04)
+    else:
+        assert nominal["version"] == 3 and nominal["max_steps"] == 500
+        assert randomized == nominal
+
+
+@pytest.mark.parametrize("old_success,new_success,old_dist,new_dist,old_reward,new_reward,improved", [
+    (0.3, 0.7, 2.829, 2.429, 5.625, 5.79, True),
+    (0.7, 0.3, 2.429, 2.829, 5.79, 8.0, False),
+    (1.0, 1.0, 2.829, 2.429, 5.625, 5.79, True),
+    (1.0, 1.0, 2.429, 2.829, 5.79, 5.625, False),
+    (0.0, 0.0, np.nextafter(2.2, 0.0), 2.2, 100.0, -1.0, True),
+    (0.0, 0.0, 2.0, 2.1, 100.0, -1.0, True),
+    (0.0, 0.0, 2.0, 1.9, 1.0, 100.0, False),
+    (None, float("nan"), 2.829, 2.429, 5.625, 5.79, True),
+    (float("inf"), None, 2.429, 2.829, 5.79, 5.625, False),
+])
+def test_stage3_v5_selection_prioritizes_success_then_cleared_reward(
+        old_success, new_success, old_dist, new_dist, old_reward, new_reward, improved):
+    import tools.train.train_ppo as ppo
+
+    protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=3)
+    previous = dict(stage=3, protocol=protocol, det_success_rate=old_success,
+                    det_distance_x=old_dist, det_reward=old_reward)
+    candidate = dict(previous, det_success_rate=new_success, det_distance_x=new_dist, det_reward=new_reward)
+    reason = "deterministic_improvement" if improved else "no_deterministic_improvement"
+    assert ppo.select_deterministic_candidate(candidate, previous) == (improved, reason)
+
+
+@pytest.mark.parametrize("old_version,old_steps,reason", [
+    (3, 500, "extended_stage3_evaluation_horizon"), (4, 900, "upgraded_stage3_selection_protocol"),
+])
+@pytest.mark.parametrize("changed", [None, "obs_dim", "max_action_delay", "squash_actions", "commands",
+                                    "seeds", "friction", "model_path", "terrain_mode", "mode", "control_dt"])
+def test_stage3_protocol_migration_preserves_benchmark_identity(old_version, old_steps, reason, changed):
+    import tools.train.train_ppo as ppo
+
+    protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=3)
+    old_protocol = dict(protocol, version=old_version, max_steps=old_steps)
+    old_protocol.pop("stage3_selection", None)
+    if changed is not None:
+        old_protocol[changed] = "different"
+    new_protocol = dict(protocol, randomize_pillars=True, pillar_density=0.8, pillar_jitter=0.04)
+    previous = dict(stage=3, protocol=old_protocol, det_distance_x=2.829, det_reward=5.625)
+    candidate = dict(previous, protocol=new_protocol, det_distance_x=2.429, det_reward=5.79)
+    expected = (True, reason) if changed is None else (False, "incompatible_evaluation_protocol")
+    assert ppo.select_deterministic_candidate(candidate, previous) == expected
+
+
+@pytest.mark.parametrize("change", [{"randomize_pillars": False}, {"pillar_density": 0.9},
+                                    {"pillar_jitter": 0.03}, {"max_steps": 500}, {"version": 4}])
+def test_stage3_v5_rejects_changed_pillar_benchmark_and_protocol_downgrades(change):
+    import tools.train.train_ppo as ppo
+
+    protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True,
+                                              stage=3, randomize_pillars=True)
+    previous = dict(stage=3, protocol=protocol, det_distance_x=2.3, det_reward=1.0)
+    candidate = dict(previous, protocol=dict(protocol, **change), det_reward=10.0)
+    assert ppo.select_deterministic_candidate(candidate, previous) == (False, "incompatible_evaluation_protocol")
+
+
+@pytest.mark.parametrize("stage,version", [(0, 3), (1, 3), (2, 3), (3, 4)])
+def test_earlier_selection_protocols_keep_distance_first_ranking(stage, version):
+    import tools.train.train_ppo as ppo
+
+    previous = dict(stage=stage, protocol={"version": version, "terrain_mode": "curriculum"},
+                    det_distance_x=2.829, det_reward=5.625, det_success_rate=0.0)
+    candidate = dict(previous, det_distance_x=2.429, det_reward=5.79, det_success_rate=1.0)
+    assert ppo.select_deterministic_candidate(candidate, previous) == (False, "no_deterministic_improvement")
+
+
+@pytest.mark.parametrize("with_details", [False, True])
+def test_stage3_training_records_optional_evaluation_details(monkeypatch, tmp_path, capsys, with_details):
+    import tools.train.train_ppo as ppo
+
+    calls = []
+    details = {"det_success_rate": 2 / 3, "det_survival_rate": 1.0}
+
+    def evaluate(*, return_details=False, **kwargs):
+        calls.append(dict(kwargs, return_details=return_details))
+        return (2.429, 5.79, details) if return_details else (2.429, 5.79)
+
+    monkeypatch.setattr(ppo, "evaluate_deterministic_rollout", evaluate if with_details else
+                        lambda **kwargs: (calls.append(kwargs) or (2.429, 5.79)))
+    monkeypatch.setattr(ppo, "next_stage", lambda **kw: (kw["stage"], 0))
+    path = tmp_path / "details_ppo.pt"
+    result = ppo.train_ppo(num_envs=1, rollout_steps=2, mini_batch_size=2, num_epochs=1,
+                           max_iterations=1, save_path=path, start_stage=3, device="cpu",
+                           randomize_pillars=True, pillar_density=0.8, pillar_jitter=0.04)
+    assert calls[0]["randomize_pillars"] is True
+    assert calls[0]["pillar_density"] == 0.8 and calls[0]["pillar_jitter"] == 0.04
+    assert calls[0].get("return_details", False) is with_details
+    checkpoint = torch.load(tmp_path / "details_best.pt", weights_only=False)
+    for key, value in details.items():
+        assert result["metrics"][key] == (value if with_details else None)
+        assert checkpoint["best_selection"][key] == (value if with_details else None)
+        assert checkpoint["metrics"][key] == (value if with_details else None)
+    output = capsys.readouterr().out
+    assert "DetDistX:" in output and "DetRew:" in output and "| Succ:" in output
+    assert ("DetSucc:" in output) is with_details
+
+
+@pytest.mark.parametrize("log_ratio,lr_factor", [(0.1, 1.5), (0.2, 1.0), (0.22, 1 / 1.5)])
+def test_adaptive_kl_reduces_lr_inside_old_deadband(monkeypatch, tmp_path, log_ratio, lr_factor):
+    import tools.train.train_ppo as ppo
+
+    original = ppo.ActorCritic.get_action_and_value
+
+    def shifted_log_prob(self, obs, action=None, **kwargs):
+        result = original(self, obs, action, **kwargs)
+        if action is not None:
+            return result[0], result[1] + log_ratio, *result[2:]
+        return result
+
+    monkeypatch.setattr(ppo.ActorCritic, "get_action_and_value", shifted_log_prob)
+    result = ppo.train_ppo(num_envs=1, rollout_steps=2, mini_batch_size=2, num_epochs=1,
+                           max_iterations=1, learning_rate=3e-4, target_kl=0.015, symmetry_coef=0.0,
+                           stand_first=True, terrain_mode="flat", device="cpu", verbose=False,
+                           save_path=tmp_path / "deadband_ppo.pt")
+    assert result["metrics"]["approx_kl"] == pytest.approx(math.expm1(log_ratio) - log_ratio, abs=1e-6)
+    assert result["metrics"]["learning_rate"] == pytest.approx(3e-4 * lr_factor)
+
+
+@pytest.mark.parametrize("reset,saved_lr,target_kl,min_lr,max_lr,expected", [
+    (True, 4.5e-4, 0.0, 1e-5, 1e-3, 1.5e-4),
+    (False, 4.5e-4, 0.0, 1e-5, 1e-3, 4.5e-4),
+    (True, 7.5e-5, 0.015, 1e-5, 1e-3, 7.5e-5),
+    (True, None, 0.015, 1e-5, 1e-3, 1.5e-4),
+    (True, float("nan"), 0.015, 1e-5, 1e-3, 1.5e-4),
+    (True, float("inf"), 0.015, 1e-5, 1e-3, 1.5e-4),
+    (True, 0.0, 0.015, 1e-5, 1e-3, 1.5e-4),
+    (True, -1.0, 0.015, 1e-5, 1e-3, 1.5e-4),
+    (True, 4.5e-4, 0.015, 2e-4, 1e-3, 2e-4),
+    (False, 4.5e-4, 0.015, 1e-5, 2e-4, 2e-4),
+])
+def test_resume_lr_cap_depends_on_optimizer_reset(tmp_path, reset, saved_lr, target_kl, min_lr, max_lr, expected):
+    import tools.train.train_ppo as ppo
+
+    path = tmp_path / "resume_cap_ppo.pt"
+    options = dict(num_envs=1, rollout_steps=1, max_iterations=1, num_epochs=0, stand_first=True,
+                   terrain_mode="flat", device="cpu", verbose=False, save_path=path, learning_rate=1.5e-4)
+    ppo.train_ppo(**options)
+    checkpoint = torch.load(path, weights_only=False)
+    if saved_lr is None:
+        checkpoint.pop("learning_rate")
+    else:
+        checkpoint["learning_rate"] = saved_lr
+    torch.save(checkpoint, path)
+    result = ppo.train_ppo(**options, resume=True, reset_optimizer_on_resume=reset,
+                           target_kl=target_kl, min_lr=min_lr, max_lr=max_lr)
+    assert result["metrics"]["learning_rate"] == pytest.approx(expected)
+    resumed = torch.load(path, weights_only=False)
+    assert resumed["learning_rate"] == pytest.approx(expected)
+    assert all(group["lr"] == pytest.approx(expected) for group in resumed["optimizer_state_dict"]["param_groups"])
+
+
+def test_periodic_snapshots_preserve_prior_iterations_on_resume(tmp_path, capsys):
+    import tools.train.train_ppo as ppo
+
+    options = dict(num_envs=1, rollout_steps=1, num_epochs=0, stand_first=True, terrain_mode="flat",
+                   device="cpu", save_path=tmp_path / "snap_ppo.pt", snapshot_interval=2, save_interval=3)
+    ppo.train_ppo(**options, max_iterations=4)
+    snapshots = sorted(tmp_path.glob("snap_iter*.pt"))
+    assert [path.name for path in snapshots] == ["snap_iter0002.pt", "snap_iter0004.pt"]
+    prior = {path: path.read_bytes() for path in snapshots}
+    ppo.train_ppo(**options, max_iterations=2, resume=True)
+    assert all(path.read_bytes() == data for path, data in prior.items())
+    for iteration in (2, 4, 6):
+        checkpoint = torch.load(tmp_path / f"snap_iter{iteration:04d}.pt", weights_only=False)
+        assert checkpoint["iterations"] == iteration
+        assert checkpoint["total_timesteps"] == iteration
+        assert "optimizer_state_dict" in checkpoint and "best_selection" in checkpoint
+    assert "[PPO] Snapshot checkpoint saved: snap_iter0006.pt (iter 6)" in capsys.readouterr().out
+    assert not list(tmp_path.glob("*.tmp*"))
+
+
+@pytest.mark.parametrize("dry_run,snapshot_interval", [(False, 0), (True, 1)])
+def test_periodic_snapshots_disabled_by_default_and_for_dry_runs(tmp_path, dry_run, snapshot_interval):
+    from tools.train.train_ppo import train_ppo
+
+    train_ppo(num_envs=1, rollout_steps=1, max_iterations=1, stand_first=True,
+              terrain_mode="flat", device="cpu", verbose=False, dry_run=dry_run,
+              save_path=tmp_path / "disabled_ppo.pt", snapshot_interval=snapshot_interval)
+    assert not list(tmp_path.glob("*_iter*.pt"))
+
+
+@pytest.mark.parametrize("options,message", [({"snapshot_interval": -1}, "snapshot_interval must be >= 0"),
+                                          ({"pillar_refresh_interval": 0}, "pillar_refresh_interval must be >= 1")])
+def test_training_checkpoint_and_pillar_intervals_validate_before_writes(tmp_path, options, message):
+    from tools.train.train_ppo import train_ppo
+
+    with pytest.raises(ValueError, match=message):
+        train_ppo(save_path=tmp_path / "invalid_ppo.pt", **options)
+    assert not list(tmp_path.iterdir())
+
+
+def test_cli_forwards_checkpoint_and_pillar_intervals(monkeypatch):
+    import tools.train.train_ppo as ppo
+
+    captured = []
+    monkeypatch.setattr(ppo, "train_ppo", lambda **kwargs: captured.append(kwargs))
+    monkeypatch.setattr(sys, "argv", ["train_ppo.py"])
+    ppo.main()
+    assert captured[-1]["snapshot_interval"] == 0 and captured[-1]["pillar_refresh_interval"] == 20
+    monkeypatch.setattr(sys, "argv", ["train_ppo.py", "--snapshot-interval", "100", "--pillar-refresh-interval", "5"])
+    ppo.main()
+    assert captured[-1]["snapshot_interval"] == 100 and captured[-1]["pillar_refresh_interval"] == 5
 
 
 def test_stage3_train_and_eval_runners_use_mixed_spawns_and_900_step_horizon(monkeypatch, tmp_path):
