@@ -444,7 +444,7 @@ def test_train_ppo_custom_pillar_reset_cadence_survives_resume(ppo_reset_probe, 
 def test_deterministic_stage3_pillars_repeat_and_restore_even_on_failure(monkeypatch, fail):
     import tools.train.train_ppo as ppo
 
-    runner = ppo.ParallelSimRunner(model_path=str(XML_V2), num_envs=1, stage=3,
+    runner = ppo.ParallelSimRunner(model_path=str(XML_V2), num_envs=1, stage=3, terrain_mode="curriculum",
                                    randomize_pillars=True, pillar_density=0.65, pillar_jitter_xy=0.025)
     try:
         ppo.apply_stage(runner.model, 3)
@@ -463,7 +463,8 @@ def test_deterministic_stage3_pillars_repeat_and_restore_even_on_failure(monkeyp
             if fail and len(layouts) == 2:
                 raise RuntimeError("evaluation failed on randomized layout")
             return np.zeros((1, 37)), np.ones(1), np.ones(1, dtype=bool), {
-                "terminal_distances_x": np.array([2.4]), "time_outs": np.ones(1, dtype=bool)}
+                "terminal_distances_x": np.array([ppo.stage_goal_xy(3)[0]]),
+                "time_outs": np.ones(1, dtype=bool), "goal_reached": np.ones(1, dtype=bool)}
 
         monkeypatch.setattr(runner, "reset", reset)
         monkeypatch.setattr(runner, "step_arrays", step)

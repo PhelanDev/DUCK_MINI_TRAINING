@@ -71,6 +71,11 @@ try:
         apply_stair_stage,
         STAGES,
         STAIR_STAGES,
+        stage_goal_xy,
+        get_stage_config,
+        is_in_goal_zone,
+        check_stage_out_of_bounds,
+        stage_max_episode_steps,
     )
 except Exception:
     apply_stage = None
@@ -818,8 +823,9 @@ def _init_viewer_nav_context(
     model: Any,
     policy: Any,
     use_nav: Optional[bool],
-    nav_goal_xy: Tuple[float, float] = (4.5, 0.0),
+    nav_goal_xy: Optional[Tuple[float, float]] = None,
     control_dt: float = 0.02,
+    stage: int = 0,
 ) -> Dict[str, Any]:
     """Build active brow-ToF scanner & planner context for viewer navigation."""
     tof_site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "site_head_tof")
@@ -837,6 +843,7 @@ def _init_viewer_nav_context(
 
     has_active_stairs = bool(stair_gids)
     stair_min_x = float(min(model.geom_pos[g, 0] - model.geom_size[g, 0] for g in stair_gids)) if stair_gids else 0.08
+    stair_max_x = float(max(model.geom_pos[g, 0] + model.geom_size[g, 0] for g in stair_gids)) if stair_gids else 1.10
     stair_half_w = float(min(model.geom_size[g, 1] for g in stair_gids)) if stair_gids else 0.45
 
     enabled = bool(use_nav) if use_nav is not None else bool(policy is not None and has_active_pillars)
@@ -855,9 +862,22 @@ def _init_viewer_nav_context(
         ),
         "tof_site_id": tof_site_id,
         "tof_sensor_adr": tof_sensor_adr,
-        "nav_goal_xy": tuple(nav_goal_xy),
+        "nav_goal_xy": tuple(nav_goal_xy) if nav_goal_xy is not None else stage_goal_xy(stage),
+        "stage": int(stage),
+        "stage_cfg": get_stage_config(stage),
+        "goal_hold_steps": 0,
+        "goal_hold_required_steps": max(1, int(round(1.0 / float(control_dt)))),
+        "in_goal_zone": False,
+        "goal_reached": False,
+        "out_of_bounds": False,
+        "fail_reason": None,
+        "task_status": "WALK" if policy is not None else "STANDBY",
+        "command": (0.0, 0.0, 0.0),
+        "head_scan": None,
+        "max_episode_steps": stage_max_episode_steps(stage),
         "stage3_active": stage3_active,
         "stair_min_x": stair_min_x,
+        "stair_max_x": stair_max_x,
         "stair_half_w": stair_half_w,
         "last_stage3_cmd": np.zeros(3, dtype=np.float32),
         "control_dt": float(control_dt),
@@ -870,6 +890,43 @@ def _reset_viewer_nav_state(nav_ctx: Dict[str, Any]) -> None:
         nav_ctx["scanner"].reset()
     if "last_stage3_cmd" in nav_ctx:
         nav_ctx["last_stage3_cmd"][:] = 0.0
+    nav_ctx.update(goal_hold_steps=0, in_goal_zone=False, goal_reached=False,
+                   out_of_bounds=False, fail_reason=None, task_status="WALK",
+                   command=(0.0, 0.0, 0.0), head_scan=None)
+
+
+def _update_viewer_goal_grade(model, data, nav_ctx, base_cmd_vel) -> str:
+    """Grade one policy control tick and stop the command throughout the goal hold."""
+    if nav_ctx["goal_reached"]:
+        nav_ctx["task_status"] = "PASS"
+        return "PASS"
+    x, y = map(float, data.qpos[:2])
+    edge_oob, corridor_oob = check_stage_out_of_bounds(
+        x, y, nav_ctx["stage_cfg"], stair_min_x=nav_ctx["stair_min_x"],
+        stair_max_x=nav_ctx["stair_max_x"], stair_half_w=nav_ctx["stair_half_w"],
+    )
+    if edge_oob or corridor_oob:
+        nav_ctx["out_of_bounds"] = True
+        nav_ctx["fail_reason"] = "OUT_OF_BOUNDS"
+    elif not get_robot_state(model, data)["is_stable"]:
+        nav_ctx["fail_reason"] = "FALLEN"
+    if nav_ctx["fail_reason"] is not None:
+        nav_ctx.update(in_goal_zone=False, goal_hold_steps=0,
+                       command=(0.0, 0.0, 0.0), head_scan=None)
+        status = "FAIL:" + nav_ctx["fail_reason"]
+    elif is_in_goal_zone(x, y, nav_ctx["stage_cfg"]):
+        nav_ctx["in_goal_zone"] = True
+        nav_ctx["goal_hold_steps"] += 1
+        nav_ctx["command"] = (0.0, 0.0, 0.0)
+        nav_ctx["head_scan"] = None
+        nav_ctx["last_stage3_cmd"][:] = 0.0
+        nav_ctx["goal_reached"] = nav_ctx["goal_hold_steps"] >= nav_ctx["goal_hold_required_steps"]
+        status = "PASS" if nav_ctx["goal_reached"] else "HOLD"
+    else:
+        nav_ctx.update(in_goal_zone=False, goal_hold_steps=0, command=tuple(base_cmd_vel))
+        status = "WALK"
+    nav_ctx["task_status"] = status
+    return status
 
 
 def _read_viewer_tof(model: Any, data: Any, nav_ctx: Dict[str, Any]) -> float:
@@ -896,6 +953,8 @@ def _step_viewer_nav(
 ) -> Tuple[Tuple[float, float, float], Optional[Tuple[float, float]], float]:
     """Update active ToF sweep buffer and compute obstacle-avoidance velocity command."""
     tof_m = _read_viewer_tof(model, data, nav_ctx)
+    if nav_ctx.get("in_goal_zone") or nav_ctx.get("goal_reached") or nav_ctx.get("fail_reason"):
+        return (0.0, 0.0, 0.0), None, tof_m
     if not nav_ctx["enabled"]:
         return tuple(float(x) for x in base_cmd_vel), None, tof_m
 
@@ -1010,8 +1069,10 @@ def run_simulation_headless(
     last_actions = np.zeros(8, dtype=np.float32)
     last_targets = np.array(data.qpos[7:15], dtype=np.float32)
     targets = target_pose
-    nav_ctx = _init_viewer_nav_context(model, policy, use_nav, control_dt=control_dt)
+    nav_ctx = _init_viewer_nav_context(model, policy, use_nav, control_dt=control_dt, stage=stage)
     eff_cmd_vel = tuple(float(x) for x in cmd_vel)
+    run_failure = None
+    run_oob = False
 
     # Setup visual servoing if requested
     blob_tracker = ColorBlobTracker(target_color) if (track and _VISION_TRACKER_AVAILABLE) else None
@@ -1026,6 +1087,9 @@ def run_simulation_headless(
     for step_idx in range(total_steps):
         if policy is not None:
             if step_idx % decimation == 0:
+                _update_viewer_goal_grade(model, data, nav_ctx, cmd_vel)
+                run_failure = run_failure or nav_ctx["fail_reason"]
+                run_oob = run_oob or nav_ctx["out_of_bounds"]
                 eff_cmd_vel, head_scan, _ = _step_viewer_nav(model, data, nav_ctx, sim_time, cmd_vel)
                 targets, last_targets, last_actions = _step_viewer_policy_control(
                     policy,
@@ -1059,7 +1123,9 @@ def run_simulation_headless(
 
         if policy is not None and auto_reset and step_idx % decimation == 0:
             state = get_robot_state(model, data)
-            if not state["is_stable"]:
+            if nav_ctx["out_of_bounds"] or not state["is_stable"]:
+                run_failure = run_failure or nav_ctx["fail_reason"] or "FALLEN"
+                run_oob = run_oob or nav_ctx["out_of_bounds"]
                 _reset_viewer_robot(model, data, target_pose, full_reset=False)
                 policy_episode_step = 0
                 last_actions = np.zeros(8, dtype=np.float32)
@@ -1067,6 +1133,20 @@ def run_simulation_headless(
                 _reset_viewer_nav_state(nav_ctx)
 
     state = get_robot_state(model, data)
+    if policy is not None and not nav_ctx["goal_reached"]:
+        edge_oob, corridor_oob = check_stage_out_of_bounds(
+            data.qpos[0], data.qpos[1], nav_ctx["stage_cfg"],
+            stair_min_x=nav_ctx["stair_min_x"], stair_max_x=nav_ctx["stair_max_x"],
+            stair_half_w=nav_ctx["stair_half_w"],
+        )
+        if edge_oob or corridor_oob:
+            nav_ctx["out_of_bounds"] = True
+            nav_ctx["fail_reason"] = "OUT_OF_BOUNDS"
+        elif not state["is_stable"]:
+            nav_ctx["fail_reason"] = nav_ctx["fail_reason"] or "FALLEN"
+        nav_ctx["fail_reason"] = nav_ctx["fail_reason"] or run_failure or "MISSED_GOAL"
+    task_status = ("PASS" if nav_ctx["goal_reached"] else "FAIL:" + nav_ctx["fail_reason"]
+                   if nav_ctx["fail_reason"] else "STABLE" if state["is_stable"] else "STANDBY")
     return {
         "completed_steps": total_steps,
         "sim_time": sim_time,
@@ -1075,6 +1155,12 @@ def run_simulation_headless(
         "is_stable": state["is_stable"],
         "left_touch": state["left_touch"],
         "right_touch": state["right_touch"],
+        "goal_reached": bool(nav_ctx["goal_reached"]),
+        "out_of_bounds": bool(nav_ctx["out_of_bounds"] or run_oob),
+        "fail_reason": nav_ctx["fail_reason"],
+        "task_status": task_status,
+        "final_x": float(data.qpos[0]),
+        "final_y": float(data.qpos[1]),
     }
 
 
@@ -1175,7 +1261,7 @@ def run_interactive_viewer(
             viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_TRANSPARENT] = 0
             policy_schema = getattr(policy, "_observation_schema", None) if policy is not None else None
             control_dt = float(policy_schema["control_dt"]) if policy_schema is not None else 0.02
-            nav_ctx = _init_viewer_nav_context(model, policy, use_nav, control_dt=control_dt)
+            nav_ctx = _init_viewer_nav_context(model, policy, use_nav, control_dt=control_dt, stage=stage)
             last_tof_m = _read_viewer_tof(model, data, nav_ctx)
             _render_tof_laser(viewer, data, nav_ctx, last_tof_m)
             viewer.sync()
@@ -1216,6 +1302,7 @@ def run_interactive_viewer(
                             legacy_observation_schema=legacy_observation_schema,
                             require_schema=True,
                         )
+                        _update_viewer_goal_grade(model, data, nav_ctx, cmd_vel)
                         eff_cmd_vel, head_scan, last_tof_m = _step_viewer_nav(model, data, nav_ctx, sim_time, cmd_vel)
                         targets, last_targets, last_actions = _step_viewer_policy_control(
                             policy,
@@ -1245,7 +1332,11 @@ def run_interactive_viewer(
 
                 if policy is not None and auto_reset and step_count % decimation == 0:
                     state = get_robot_state(model, data)
-                    if not state["is_stable"]:
+                    if nav_ctx["goal_reached"] or nav_ctx["out_of_bounds"] or not state["is_stable"]:
+                        status = nav_ctx["task_status"] if nav_ctx["fail_reason"] or nav_ctx["goal_reached"] else "FAIL:FALLEN"
+                        label = ("ĐẠT ĐÍCH" if nav_ctx["goal_reached"] else
+                                 "THẤT BẠI: RA KHỎI ĐƯỜNG CHẠY" if nav_ctx["out_of_bounds"] else "THẤT BẠI: NGÃ")
+                        print(f"\n[{label}] Goal={nav_ctx['nav_goal_xy']} | {status}", flush=True)
                         _reset_viewer_robot(model, data, target_qpos, full_reset=False)
                         policy_episode_step = 0
                         last_actions = np.zeros(8, dtype=np.float32)
@@ -1260,6 +1351,7 @@ def run_interactive_viewer(
                     status_str = "ỔN ĐỊNH" if state["is_stable"] else "MẤT THĂNG BẰNG"
                     print(
                         f"\r[T={elapsed:5.1f}s] Chiều cao z={state['root_pos'][2]:.3f}m | "
+                        f"Goal={nav_ctx['nav_goal_xy']} | {nav_ctx['task_status']} | "
                         f"Trạng thái: {status_str} | ToF={last_tof_m:.2f}m | Chạm sàn: L={state['left_touch']:.1f} N, R={state['right_touch']:.1f} N",
                         end="",
                         flush=True,
@@ -1391,7 +1483,7 @@ def run_opencv_viewer(
     renderer = mujoco.Renderer(model, 480, 640)
     policy_schema = getattr(policy, "_observation_schema", None) if policy is not None else None
     control_dt = float(policy_schema["control_dt"]) if policy_schema is not None else 0.02
-    nav_ctx = _init_viewer_nav_context(model, policy, use_nav, control_dt=control_dt)
+    nav_ctx = _init_viewer_nav_context(model, policy, use_nav, control_dt=control_dt, stage=stage)
 
     policy_mtime = 0.0
     last_reload_check = 0.0
@@ -1466,6 +1558,7 @@ def run_opencv_viewer(
                 for _ in range(steps_per_frame):
                     if policy is not None:
                         if step_count % decimation == 0:
+                            _update_viewer_goal_grade(model, data, nav_ctx, cmd_vel)
                             eff_cmd_vel, head_scan, _ = _step_viewer_nav(model, data, nav_ctx, sim_time, cmd_vel)
                             targets, last_targets, last_actions = _step_viewer_policy_control(
                                 policy,
@@ -1500,7 +1593,11 @@ def run_opencv_viewer(
 
                     if policy is not None and auto_reset and step_count % decimation == 0:
                         state = get_robot_state(model, data)
-                        if not state["is_stable"]:
+                        if nav_ctx["goal_reached"] or nav_ctx["out_of_bounds"] or not state["is_stable"]:
+                            status = nav_ctx["task_status"] if nav_ctx["fail_reason"] or nav_ctx["goal_reached"] else "FAIL:FALLEN"
+                            label = ("ĐẠT ĐÍCH" if nav_ctx["goal_reached"] else
+                                     "THẤT BẠI: RA KHỎI ĐƯỜNG CHẠY" if nav_ctx["out_of_bounds"] else "THẤT BẠI: NGÃ")
+                            print(f"\n[{label}] Goal={nav_ctx['nav_goal_xy']} | {status}", flush=True)
                             _reset_viewer_robot(model, data, target_qpos, full_reset=False)
                             policy_episode_step = 0
                             last_actions = np.zeros(8, dtype=np.float32)
@@ -1514,6 +1611,11 @@ def run_opencv_viewer(
             state = get_robot_state(model, data)
             tof_m = _read_viewer_tof(model, data, nav_ctx)
             hud_color = (0, 255, 0) if state["is_stable"] else (0, 0, 255)
+            cv2.putText(
+                bgr_frame,
+                f"Goal: {nav_ctx['nav_goal_xy']} | {nav_ctx['task_status']}",
+                (20, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.5, hud_color, 1,
+            )
             cv2.putText(
                 bgr_frame,
                 f"CyberDuck V2 (Stage {stage})",

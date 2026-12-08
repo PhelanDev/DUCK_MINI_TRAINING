@@ -39,6 +39,8 @@ from sim.env.terrain_curriculum import (
     apply_stair_stage,
     next_stage,
     next_stair_stage,
+    stage_goal_xy,
+    stage_max_episode_steps,
 )
 
 DEFAULT_MODEL_PATH = MODEL_PATH
@@ -400,7 +402,7 @@ def apply_timeout_bootstrap(
 
 
 def deterministic_eval_horizon(stage: int, terrain_mode: str) -> int:
-    return 900 if terrain_mode == "curriculum" and int(stage) == 3 else 500
+    return stage_max_episode_steps(stage, terrain_mode)
 
 
 def deterministic_eval_protocol(
@@ -411,7 +413,7 @@ def deterministic_eval_protocol(
     path = Path(model_path).resolve()
     stage3 = terrain_mode == "curriculum" and int(stage) == 3
     protocol = {
-        "version": 6 if stage3 else 3,
+        "version": 7 if terrain_mode == "curriculum" else 3,
         "commands": [0.18, 0.22, 0.25], "seeds": [0, 1, 2],
         "friction": 1.2, "max_steps": deterministic_eval_horizon(stage, terrain_mode),
         "control_dt": 0.02,
@@ -420,20 +422,24 @@ def deterministic_eval_protocol(
         "squash_actions": bool(squash_actions), "mode": "walk",
         "max_action_delay": int(max_action_delay),
     }
-    if stage3:
-        protocol["stage3_selection"] = "success_then_reward_at_2.2m"
+    if terrain_mode == "curriculum":
+        protocol.update(goal_xy=list(stage_goal_xy(stage)), goal_hold_s=1.0, strict_goal_selection=True)
         protocol["foot_flatness_penalty"] = float(_DEFAULT_CFG.REWARD_WEIGHTS["foot_flatness_penalty"])
-        if randomize_pillars:
+        if stage3 and randomize_pillars:
             protocol.update(randomize_pillars=True, pillar_density=float(pillar_density),
                             pillar_jitter=float(pillar_jitter))
     return protocol
 
 
-def _stage3_selection_key(record):
+def _curriculum_selection_key(record):
     success = record.get("det_success_rate")
     success = float(success) if success is not None and math.isfinite(float(success)) else 0.0
     distance, reward = float(record["det_distance_x"]), float(record["det_reward"])
-    return (success, 1, reward, distance) if distance >= 2.20 else (success, 0, distance, reward)
+    has_success = success > 0.0 if record.get("protocol", {}).get("version", 0) >= 7 else distance >= 2.20
+    return (success, 1, reward, distance) if has_success else (success, 0, distance, reward)
+
+
+_stage3_selection_key = _curriculum_selection_key
 
 
 def select_deterministic_candidate(candidate, previous):
@@ -451,24 +457,22 @@ def select_deterministic_candidate(candidate, previous):
     if previous["protocol"] != candidate["protocol"]:
         old_protocol, new_protocol = previous["protocol"], candidate["protocol"]
         migration_fields = {"version", "max_steps", "stage3_selection", "foot_flatness_penalty",
-                            "randomize_pillars", "pillar_density", "pillar_jitter"}
+                            "randomize_pillars", "pillar_density", "pillar_jitter",
+                            "goal_xy", "goal_hold_s", "strict_goal_selection"}
         old_comparable = {k: v for k, v in old_protocol.items() if k not in migration_fields}
         new_comparable = {k: v for k, v in new_protocol.items() if k not in migration_fields}
         if not (
-            candidate["stage"] == 3
-            and new_protocol.get("terrain_mode") == "curriculum"
-            and (old_protocol.get("version", 0) < 5 <= new_protocol.get("version", 0)
-                 or old_protocol.get("version", 0) < 6 <= new_protocol.get("version", 0))
-            and new_protocol.get("max_steps") == 900
-            and old_protocol.get("max_steps") in (500, 900)
+            new_protocol.get("terrain_mode") == "curriculum"
+            and old_protocol.get("version", 0) < 7 == new_protocol.get("version", 0)
+            and old_protocol.get("max_steps") in (500, 750, 900, 1200)
             and old_comparable == new_comparable
         ):
             return False, "incompatible_evaluation_protocol"
-        return True, ("extended_stage3_evaluation_horizon" if old_protocol["max_steps"] == 500
-                      else "upgraded_stage3_selection_protocol")
-    if (candidate["stage"] == 3 and candidate["protocol"].get("terrain_mode") == "curriculum"
-            and candidate["protocol"].get("version", 0) >= 5):
-        improved = _stage3_selection_key(candidate) > _stage3_selection_key(previous)
+        return True, "upgraded_curriculum_selection_protocol"
+    if (candidate["protocol"].get("terrain_mode") == "curriculum"
+            and (candidate["protocol"].get("version", 0) >= 7
+                 or candidate["stage"] == 3 and candidate["protocol"].get("version", 0) >= 5)):
+        improved = _curriculum_selection_key(candidate) > _curriculum_selection_key(previous)
     else:
         improved = (candidate["det_distance_x"], candidate["det_reward"]) > (
             previous["det_distance_x"], previous["det_reward"])
@@ -499,7 +503,7 @@ def evaluate_deterministic_rollout(
     """Mean displacement and step reward, optionally with survival and goal success rates."""
     if num_episodes < 1 or max_steps < 1:
         raise ValueError("Evaluation requires positive episode and step counts")
-    if stage == 3 and terrain_mode == "curriculum" and max_steps == 500:
+    if terrain_mode == "curriculum" and max_steps == 500:
         max_steps = deterministic_eval_horizon(stage, terrain_mode)
     commands = list(commands) if commands is not None else (
         [float(cmd_vx)] * num_episodes if cmd_vx is not None else
@@ -513,7 +517,8 @@ def evaluate_deterministic_rollout(
         terrain_mode=terrain_mode, stand_still=stand_still,
         friction_range=(1.2, 1.2), randomize_pillars=False,
         max_action_delay_steps=int(max_action_delay),
-        nav_goal_xy=(4.5, 0.0),
+        nav_goal_xy=None,
+        max_episode_steps=stage_max_episode_steps(stage, terrain_mode),
     )
     if runner.num_envs != 1:
         raise ValueError("Deterministic evaluation requires a dedicated single-env runner")
@@ -554,6 +559,8 @@ def evaluate_deterministic_rollout(
                 runner.ep_guided_straight[0] = True
                 runner.commands[0, 0] = command
                 runner.commands[0, 1] = 0.0
+                if hasattr(runner, "ep_base_walk_vx"):
+                    runner.ep_base_walk_vx[0] = command
                 runner.update_straight_guidance_commands([0])
                 obs_raw[0] = runner._extract_obs(0)
             elif stand_still or not nav_active:
@@ -562,6 +569,7 @@ def evaluate_deterministic_rollout(
             start_x = float(runner.datas[0].qpos[0])
             end_x, total_reward, steps_run = start_x, 0.0, 0
             survived_ep = True
+            goal_ep = False
             for _ in range(max_steps):
                 obs_t = torch.as_tensor(obs_rms.normalize(obs_raw), dtype=torch.float32, device=device)
                 with torch.no_grad():
@@ -575,20 +583,21 @@ def evaluate_deterministic_rollout(
                     # Terminal progress is episode-relative; qpos has already auto-reset.
                     end_x = start_x + float(info["terminal_distances_x"][0])
                     survived_ep = bool(info.get("time_outs", [False])[0])
+                    goal_ep = bool(info.get("goal_reached", [False])[0])
                     break
                 end_x = float(runner.datas[0].qpos[0])
-                if guided_curriculum:
+                in_goal = bool(getattr(runner, "in_goal_zone", np.zeros(1, dtype=bool))[0])
+                if guided_curriculum and not in_goal:
                     runner.commands[0, 0] = command
                     runner.commands[0, 1] = 0.0
                     obs_raw[0] = runner._extract_obs(0)
-                elif stand_still or not nav_active:
+                elif (stand_still or not nav_active) and not in_goal:
                     runner.commands[0] = [0.0 if stand_still else command, 0.0, 0.0]
                     obs_raw[0] = runner._extract_obs(0)
             distances.append(end_x - start_x)
             episode_rewards.append(total_reward / steps_run)
             survivals.append(survived_ep)
-            successes.append(stage == 3 and terrain_mode == "curriculum" and survived_ep
-                             and end_x >= 2.20 and end_x - start_x >= STAGE_MIN_DISTANCE_X[3])
+            successes.append(bool(goal_ep) if terrain_mode == "curriculum" else False)
         result = float(np.mean(distances)), float(np.mean(episode_rewards))
         if return_details:
             return (*result, {"det_survival_rate": float(np.mean(survivals)),
@@ -844,7 +853,7 @@ def train_ppo(
         decimation=10,
         stage=current_stage,
         terrain_mode=terrain_mode,
-        max_episode_steps=(900 if terrain_mode == "curriculum" else 500),
+        max_episode_steps=stage_max_episode_steps(current_stage, terrain_mode),
         stage3_mixed_spawn=stage3_mixed_spawn,
         stage3_flat_retention_prob=stage3_flat_retention_prob,
         stand_still=stand_first,
@@ -863,7 +872,7 @@ def train_ppo(
         encoder_bias_rad=encoder_bias_rad,
         imu_mount_max_rad=imu_mount_max_rad,
         delay_joint_vel_obs=delay_joint_vel_obs,
-        nav_goal_xy=(4.5, 0.0),
+        nav_goal_xy=None,
     )
     if curriculum_smoothness:
         runner.cfg = MicroDuck8DoFConfig()
@@ -1072,6 +1081,7 @@ def train_ppo(
             if loaded_stage > current_stage:
                 current_stage = loaded_stage
                 runner.set_stage(current_stage)
+                runner.max_episode_steps = stage_max_episode_steps(current_stage, terrain_mode)
             if resume:
                 if min_resume_std is not None:
                     model.min_log_std = max(model.min_log_std, math.log(float(min_resume_std)))
@@ -1208,11 +1218,10 @@ def train_ppo(
             # Smooth velocity warmup over first 15 iterations: stabilize early stepping balance
             if not stand_first and not transfer_loaded and iteration <= 15:
                 max_cmd_vx = 0.15 + 0.35 * (iteration / 15.0)
+                walk_mask = ~getattr(runner, "in_goal_zone", np.zeros(num_envs, dtype=bool))
                 if zero_cmd_prob > 0.0 or turn_in_place_prob > 0.0:
-                    walk_mask = runner.commands[:, 0] > 0.0
-                    runner.commands[walk_mask, 0] = np.clip(runner.commands[walk_mask, 0], 0.08, max_cmd_vx)
-                else:
-                    runner.commands[:, 0] = np.clip(runner.commands[:, 0], 0.08, max_cmd_vx)
+                    walk_mask &= runner.commands[:, 0] > 0.0
+                runner.commands[walk_mask, 0] = np.clip(runner.commands[walk_mask, 0], 0.08, max_cmd_vx)
 
             # ------------------------------------------------------------------
             # Phase 1: Rollout Collection
@@ -1523,10 +1532,10 @@ def train_ppo(
                     eval_runner = ParallelSimRunner(
                         model_path=str(sim_model_path), num_envs=1, decimation=10,
                         stage=rollout_stage, terrain_mode=terrain_mode, stand_still=False,
-                        max_episode_steps=deterministic_eval_horizon(rollout_stage, terrain_mode),
+                        max_episode_steps=stage_max_episode_steps(rollout_stage, terrain_mode),
                         friction_range=(1.2, 1.2), randomize_pillars=False,
                         max_action_delay_steps=int(max_action_delay),
-                        nav_goal_xy=(4.5, 0.0),
+                        nav_goal_xy=None,
                         stage3_mixed_spawn=False,
                         stage3_flat_retention_prob=0.0,
                     )
@@ -1615,6 +1624,7 @@ def train_ppo(
                         )
                 current_stage = new_stage
                 runner.set_stage(current_stage)
+                runner.max_episode_steps = stage_max_episode_steps(current_stage, terrain_mode)
                 current_obs_raw = runner.reset()
                 current_critic_raw = get_runner_critic_obs(raw_obs=current_obs_raw)
                 update_rms_pair(current_obs_raw, current_critic_raw)

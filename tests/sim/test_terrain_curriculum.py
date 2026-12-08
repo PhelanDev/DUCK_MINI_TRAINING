@@ -20,10 +20,144 @@ from sim.env.terrain_curriculum import (
     apply_stage,
     next_stage,
     next_stair_stage,
+    get_stage_config,
+    stage_goal_xy,
+    stage_max_episode_steps,
+    is_in_goal_zone,
+    check_stage_out_of_bounds,
+    randomize_pillars,
 )
 
 STAIR_GEOMS = ["stair_step_1", "stair_step_2", "stair_step_3", "stair_platform"]
 ARENA_WALLS = ["arena_wall_east", "arena_wall_west", "arena_wall_north", "arena_wall_south"]
+
+
+@pytest.mark.parametrize("stage,goal,half_y,bounds,corridor,horizon", [
+    (0, 2.0, 0.35, (-0.50, 2.60), 0.50, 750),
+    (1, 2.6, 0.35, (-0.50, 3.10), 0.50, 900),
+    (2, 3.6, 0.45, (-1.10, 4.20), 1.05, 1200),
+    (3, 3.7, 0.35, (-1.00, 4.25), 0.95, 1200),
+])
+def test_stage_goal_track_and_horizon_contract(stage, goal, half_y, bounds, corridor, horizon):
+    cfg = get_stage_config(stage)
+    assert cfg is STAGES[stage]
+    assert stage_goal_xy(stage) == (goal, 0.0)
+    assert cfg.goal_half_x == 0.25 and cfg.goal_half_y == half_y
+    assert (cfg.track_min_x, cfg.track_max_x) == bounds
+    assert cfg.corridor_half_y == corridor
+    assert stage_max_episode_steps(stage) == cfg.max_episode_steps == horizon
+    assert stage_max_episode_steps(stage, "flat") == 500
+    assert STAGE_MIN_DISTANCE_X[stage] == pytest.approx(goal - 0.25)
+    x = np.array([[goal, goal - 0.26], [goal + 0.26, goal]])
+    y = np.array([[0.0], [half_y + 0.01]])
+    inside = is_in_goal_zone(x, y, cfg)
+    assert inside.dtype == np.bool_
+    np.testing.assert_array_equal(inside, [[True, False], [False, False]])
+    assert is_in_goal_zone(goal, 0.0, cfg) is True
+    for i in range(2):
+        for j in range(2):
+            assert is_in_goal_zone(x[i, j], y[i, 0], cfg) is bool(inside[i, j])
+
+
+def test_inclusive_goal_and_track_boundaries_with_scalar_batch_parity():
+    cfg = get_stage_config(0)
+    x = np.array([1.75, np.nextafter(1.75, -np.inf), 2.25, np.nextafter(2.25, np.inf)])
+    np.testing.assert_array_equal(is_in_goal_zone(x, 0, cfg), [True, False, True, False])
+    for dtype in (np.float32, np.float64):
+        y = np.array([0.5, np.nextafter(dtype(0.5), dtype(np.inf))], dtype=dtype)
+        edge, corridor = check_stage_out_of_bounds(np.zeros(2, dtype=dtype), y, cfg)
+        np.testing.assert_array_equal(edge, [False, False])
+        np.testing.assert_array_equal(corridor, [False, True])
+        for i in range(2):
+            assert check_stage_out_of_bounds(0, y[i], cfg) == (bool(edge[i]), bool(corridor[i]))
+    assert check_stage_out_of_bounds(cfg.track_min_x, 0, cfg) == (False, False)
+    assert check_stage_out_of_bounds(cfg.track_max_x, 0, cfg) == (False, False)
+
+
+@pytest.mark.parametrize("stage", range(4))
+def test_stage_bounds_distinguish_stair_edges_from_corridor(stage):
+    cfg = get_stage_config(stage)
+    x = np.array([0.0, 1.0, 2.1, cfg.track_max_x + 0.01])
+    y = np.array([cfg.corridor_half_y + 0.01, 0.495, 0.56, 0.0])
+    kwargs = dict(stair_min_x=0.6, stair_max_x=2.0, stair_half_w=0.45)
+    edge, corridor = check_stage_out_of_bounds(x, y, cfg, **kwargs)
+    np.testing.assert_array_equal(edge, [False, cfg.stair_step_h > 0.0, False, False])
+    expected_post = 0.55 if stage == 3 else cfg.corridor_half_y
+    np.testing.assert_array_equal(corridor, [True, False, 0.56 > expected_post, True])
+    assert not (edge & corridor).any()
+    for i in range(4):
+        assert check_stage_out_of_bounds(x[i], y[i], cfg, **kwargs) == (bool(edge[i]), bool(corridor[i]))
+
+
+@pytest.mark.parametrize("stage", range(4))
+def test_stage_visuals_match_goal_and_track(stage):
+    model = mujoco.MjModel.from_xml_path("src/robot/cyberduck_v2.xml")
+    apply_stage(model, 3)
+    apply_stage(model, stage)
+    cfg = get_stage_config(stage)
+    gid = lambda name: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
+    pad = gid("arena_goal_pad")
+    z = 0.006 if cfg.stair_step_h > 0 else 0.001
+    np.testing.assert_allclose(model.geom_pos[pad], [cfg.goal_x, cfg.goal_y, z])
+    np.testing.assert_allclose(model.geom_size[pad], [cfg.goal_half_x, cfg.goal_half_y, 0.001])
+    for name, sign in (("arena_lane_left", 1), ("arena_lane_right", -1)):
+        g = gid(name)
+        np.testing.assert_allclose(model.geom_pos[g], [(cfg.track_min_x + cfg.track_max_x) / 2,
+                                                     sign * cfg.corridor_half_y, 0.001])
+        assert model.geom_size[g, 0] == pytest.approx((cfg.track_max_x - cfg.track_min_x) / 2)
+    left, right, top = map(gid, ("arena_goal_left", "arena_goal_right", "arena_goal_top"))
+    assert model.geom_pos[left, 1] == -model.geom_pos[right, 1]
+    assert model.geom_size[top, 1] >= model.geom_pos[left, 1] + model.geom_size[left, 1]
+    for name in ("arena_goal_pad", "arena_goal_left", "arena_goal_right", "arena_goal_top",
+                 "arena_lane_left", "arena_lane_right"):
+        g = gid(name)
+        assert model.geom_contype[g] == model.geom_conaffinity[g] == model.geom_group[g] == 0
+        assert model.geom_pos[g, 0] <= cfg.track_max_x
+    np.testing.assert_allclose(model.geom_pos[[left, right, top], 0], cfg.goal_x + cfg.goal_half_x)
+
+
+def test_runway_wall_faces_floor_and_visual_trim_are_compact():
+    model = mujoco.MjModel.from_xml_path("src/robot/cyberduck_v2.xml")
+    gid = lambda name: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
+    np.testing.assert_allclose(model.geom_pos[gid("floor")], [2.20, 0, 0])
+    np.testing.assert_allclose(model.geom_size[gid("floor")], [3.40, 1.20, 0.1])
+    for name, axis, sign, face in (("east", 0, -1, 5.60), ("west", 0, 1, -1.20),
+                                    ("north", 1, -1, 1.20), ("south", 1, 1, -1.20)):
+        g = gid("arena_wall_" + name)
+        assert model.geom_pos[g, axis] + sign * model.geom_size[g, axis] == pytest.approx(face)
+        assert model.geom_contype[g] == model.geom_conaffinity[g] == 1
+    for g in range(model.ngeom):
+        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g) or ""
+        if name.startswith(("arena_baseboard_", "arena_led_", "arena_win_", "arena_pilaster_")):
+            x, y = model.geom_pos[g, :2]
+            assert -1.20 <= x <= 5.60 and abs(y) <= 1.20
+            assert model.geom_contype[g] == model.geom_conaffinity[g] == model.geom_group[g] == 0
+        if name.startswith("arena_mark_"):
+            assert abs(model.geom_pos[g, 1]) + model.geom_size[g, 1] <= 0.35
+
+
+@pytest.mark.parametrize("stage", [2, 3])
+def test_pillar_randomization_respects_wall_radius_margins(stage):
+    model = mujoco.MjModel.from_xml_path("src/robot/cyberduck_v2.xml")
+    rng = np.random.default_rng(13)
+    for jitter in (0.06, 0.5, 1.5):
+        for _ in range(20):
+            names = randomize_pillars(model, stage, rng, jitter_xy=jitter)
+            for name in names:
+                g = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
+                x, y = model.geom_pos[g, :2]
+                r = model.geom_size[g, 0]
+                assert abs(y) <= 1.05
+                assert abs(y) + r < 1.20
+                assert x - r > -1.20
+
+
+@pytest.mark.parametrize("stage", [0, 1, 2])
+@pytest.mark.parametrize("ep_len", [199.99, 200.0, 250.0, 350.0, 400.0])
+def test_promotion_accepts_fast_goal_runs_at_200_steps(stage, ep_len):
+    result = next_stage(stage, ep_len, hold_count=5, mean_distance_x=STAGE_MIN_DISTANCE_X[stage],
+                        success_rate=0.8, mean_swing_clearance=0.02)
+    assert result == ((stage + 1, 0) if ep_len >= 200 else (stage, 0))
 
 
 def test_stage_dataclass_fields():
@@ -156,7 +290,7 @@ def test_next_stage_requires_hold_and_foot_lift_clearance():
         ep_len_mean=460.0,
         rew_lin_vel_ratio=0.90,
         hold_count=hold,
-        mean_distance_x=1.4,
+        mean_distance_x=1.8,
         success_rate=0.90,
         mean_swing_clearance=0.008,
     )
@@ -169,7 +303,7 @@ def test_next_stage_requires_hold_and_foot_lift_clearance():
             ep_len_mean=460.0,
             rew_lin_vel_ratio=0.90,
             hold_count=hold,
-            mean_distance_x=1.4,
+            mean_distance_x=1.8,
             success_rate=0.90,
             mean_swing_clearance=0.018,
         )
@@ -180,7 +314,7 @@ def test_next_stage_requires_hold_and_foot_lift_clearance():
         ep_len_mean=460.0,
         rew_lin_vel_ratio=0.90,
         hold_count=hold,
-        mean_distance_x=1.4,
+        mean_distance_x=1.8,
         success_rate=0.90,
         mean_swing_clearance=0.018,
     )
@@ -193,8 +327,8 @@ def test_next_stage_never_regresses():
 
 
 def test_stage0_unlock_threshold_and_stage3_distance():
-    assert STAGE_MIN_DISTANCE_X[0] == pytest.approx(1.0)
-    assert STAGE_MIN_DISTANCE_X[3] == pytest.approx(1.8)
+    assert STAGE_MIN_DISTANCE_X[0] == pytest.approx(1.75)
+    assert STAGE_MIN_DISTANCE_X[3] == pytest.approx(3.45)
 
     stage, hold = 0, 0
     for _ in range(6):
@@ -202,10 +336,10 @@ def test_stage0_unlock_threshold_and_stage3_distance():
         assert stage == 0 and hold == 0
 
     for _ in range(5):
-        stage, hold = next_stage(stage=stage, ep_len_mean=456.9, hold_count=hold, mean_distance_x=1.05, success_rate=0.80)
+        stage, hold = next_stage(stage=stage, ep_len_mean=350.0, hold_count=hold, mean_distance_x=1.80, success_rate=0.80)
         assert stage == 0
     assert hold == 5
-    stage, hold = next_stage(stage=stage, ep_len_mean=456.9, hold_count=hold, mean_distance_x=1.05, success_rate=0.80)
+    stage, hold = next_stage(stage=stage, ep_len_mean=350.0, hold_count=hold, mean_distance_x=1.80, success_rate=0.80)
     assert stage == 1 and hold == 0
 
 
@@ -751,10 +885,10 @@ def test_stage3_success_metric_uses_full_course_survival_and_stair_traversal():
     try:
         runner.completed_episode_outcomes.extend(
             [
-                (1.4, 3.9, False),  # Mixed spawn: never contributes to Succ.
-                (0.0, 2.19, False),  # Full course, short of stair traversal.
-                (0.0, 2.21, True),  # Traversal distance reached after a fall.
-                (0.0, 2.21, False),  # Full-course, survived beyond the first tread.
+                (1.4, 3.9, False, True),  # Mixed spawn: never contributes to Succ.
+                (0.0, 3.7, False, False),  # Reached the pad without completing the hold.
+                (0.0, 3.7, True, True),  # A fall invalidates goal completion.
+                (0.0, 3.7, False, True),  # Full-course completion.
             ]
         )
         assert runner.get_success_rate(min_dist=1.8) == pytest.approx(1.0 / 3.0)

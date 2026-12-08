@@ -6,6 +6,15 @@ import pytest
 from sim.behaviors.nav_planner import LidarWaypointPlanner, NavPlannerConfig, RAY_ANGLES
 
 
+@pytest.mark.parametrize("distance", [0.151, 0.20, 0.35, 0.549, 0.55, 0.75, 2.0])
+def test_planner_maintains_approach_speed_outside_goal_tolerance(distance):
+    planner = LidarWaypointPlanner(NavPlannerConfig(max_vx=0.30, goal_tol=0.15))
+    command = planner.compute_command(np.zeros(2), 0.0, np.array([distance, 0]))
+    assert command[0] == pytest.approx(0.30 * min(1.0, max(0.55, distance)))
+    assert command[0] >= 0.30 * 0.55 - 1e-7
+    np.testing.assert_array_equal(planner.compute_command(np.zeros(2), 0.0, np.array([0.14, 0])), 0)
+
+
 def test_nav_planner_steers_toward_goal_and_avoids_blocked_front():
     planner = LidarWaypointPlanner(NavPlannerConfig())
     # Clear front -> move forward toward goal at (2.0, 0.0)

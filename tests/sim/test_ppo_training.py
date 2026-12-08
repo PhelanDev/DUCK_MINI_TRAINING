@@ -1919,20 +1919,96 @@ def test_train_ppo_defaults_to_stairs_and_forwards_delay_to_eval_runner(monkeypa
     assert res["metrics"]["evaluation_protocol"]["max_action_delay"] == 2
 
 
+@pytest.mark.parametrize("stage,steps", [(0, 750), (1, 900), (2, 1200), (3, 1200)])
+def test_curriculum_v7_protocol_has_shared_goal_and_horizon(stage, steps):
+    import tools.train.train_ppo as ppo
+    from sim.env.terrain_curriculum import stage_goal_xy
+
+    protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=stage)
+    assert protocol["version"] == 7 and protocol["max_steps"] == steps
+    assert protocol["goal_xy"] == list(stage_goal_xy(stage))
+    assert protocol["goal_hold_s"] == 1.0 and protocol["strict_goal_selection"] is True
+    assert protocol["foot_flatness_penalty"] == -4.0
+    assert ppo.deterministic_eval_horizon(stage, "curriculum") == steps
+    flat = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "flat", 37, True, stage=stage)
+    assert flat["version"] == 3 and flat["max_steps"] == 500
+    assert "goal_xy" not in flat and "strict_goal_selection" not in flat
+
+
+@pytest.mark.parametrize("stage", range(4))
+@pytest.mark.parametrize("version", [3, 4, 5, 6])
+@pytest.mark.parametrize("old_steps", [500, 750, 900, 1200])
+def test_all_curriculum_stages_migrate_older_protocols(stage, version, old_steps):
+    import tools.train.train_ppo as ppo
+
+    protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=stage)
+    old = {key: value for key, value in protocol.items()
+           if key not in {"goal_xy", "goal_hold_s", "strict_goal_selection", "foot_flatness_penalty"}}
+    old.update(version=version, max_steps=old_steps)
+    previous = dict(stage=stage, protocol=old, det_distance_x=1.8, det_reward=4)
+    candidate = dict(previous, protocol=protocol, det_distance_x=1.5, det_reward=2)
+    assert ppo.select_deterministic_candidate(candidate, previous) == (True, "upgraded_curriculum_selection_protocol")
+    assert ppo.select_deterministic_candidate(previous, candidate) == (False, "incompatible_evaluation_protocol")
+
+
+@pytest.mark.parametrize("stage", range(4))
+def test_v7_selection_requires_success_before_reward_ranking(stage):
+    import tools.train.train_ppo as ppo
+
+    protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=stage)
+    previous = dict(stage=stage, protocol=protocol, det_distance_x=2.8, det_reward=1, det_success_rate=0)
+    candidate = dict(previous, det_distance_x=2.4, det_reward=100)
+    assert not ppo.select_deterministic_candidate(candidate, previous)[0]
+    candidate["det_success_rate"] = 0.5
+    assert ppo.select_deterministic_candidate(candidate, previous)[0]
+    previous["det_success_rate"] = 0.5
+    assert ppo.select_deterministic_candidate(candidate, previous)[0]
+
+
+def test_training_velocity_warmup_preserves_goal_hold_across_rollouts(monkeypatch, tmp_path):
+    import mujoco
+    import tools.train.train_ppo as ppo
+
+    stopped_ticks = []
+
+    class GoalRunner(ppo.ParallelSimRunner):
+        def reset(self, *args, **kwargs):
+            super().reset(*args, **kwargs)
+            self.datas[0].qpos[0] = 2.0
+            mujoco.mj_forward(self.model, self.datas[0])
+            return self.get_observations()
+
+        def _step_subrange(self, *args):
+            pass
+
+        def step_arrays(self, actions):
+            if self.in_goal_zone[0]:
+                np.testing.assert_array_equal(self.commands[0], 0)
+                stopped_ticks.append(True)
+            return super().step_arrays(actions)
+
+    monkeypatch.setattr(ppo, "ParallelSimRunner", GoalRunner)
+    ppo.train_ppo(num_envs=1, rollout_steps=2, max_iterations=2, dry_run=True,
+                  device="cpu", verbose=False, save_path=tmp_path / "goal_warmup.pt")
+    assert len(stopped_ticks) == 3
+
+
 def test_ppo_deterministic_evaluation_horizon_contract():
     import ast
     import inspect
     import tools.train.train_ppo as ppo
 
     protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True)
-    assert protocol["version"] == 3
-    assert protocol["max_steps"] == 500
+    assert protocol["version"] == 7
+    assert protocol["max_steps"] == 750
     stage3_protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=3)
-    assert stage3_protocol["version"] == 6
+    assert stage3_protocol["version"] == 7
     assert stage3_protocol["foot_flatness_penalty"] == -4.0
-    assert stage3_protocol["stage3_selection"] == "success_then_reward_at_2.2m"
-    assert stage3_protocol["max_steps"] == 900
-    assert ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=2)["max_steps"] == 500
+    assert stage3_protocol["strict_goal_selection"] is True
+    assert stage3_protocol["goal_xy"] == [3.7, 0.0]
+    assert stage3_protocol["goal_hold_s"] == 1.0
+    assert stage3_protocol["max_steps"] == 1200
+    assert ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=2)["max_steps"] == 1200
     assert ppo.evaluate_deterministic_rollout.__defaults__[2] == 500
     assert inspect.signature(ppo.evaluate_deterministic_rollout).parameters["max_steps"].default == 500
     tree = ast.parse(inspect.getsource(ppo.train_ppo))
@@ -1949,7 +2025,7 @@ def test_stage3_longer_eval_replaces_short_horizon_best_baseline():
     previous_protocol = {**current, "version": 3, "max_steps": 500}
     previous = {"stage": 3, "det_distance_x": 1.8, "det_reward": 2.0, "protocol": previous_protocol}
     candidate = {"stage": 3, "det_distance_x": 2.2, "det_reward": 1.0, "protocol": current}
-    assert ppo.select_deterministic_candidate(candidate, previous) == (True, "extended_stage3_evaluation_horizon")
+    assert ppo.select_deterministic_candidate(candidate, previous) == (True, "upgraded_curriculum_selection_protocol")
 
     incompatible = {**candidate, "protocol": {**current, "obs_dim": 42}}
     assert ppo.select_deterministic_candidate(incompatible, previous) == (False, "incompatible_evaluation_protocol")
@@ -1970,7 +2046,8 @@ def test_deterministic_protocol_pillar_settings_are_stage3_only(terrain, stage):
     if terrain == "curriculum" and stage == 3:
         assert randomized == dict(nominal, randomize_pillars=True, pillar_density=0.8, pillar_jitter=0.04)
     else:
-        assert nominal["version"] == 3 and nominal["max_steps"] == 500
+        assert nominal["version"] == (7 if terrain == "curriculum" else 3)
+        assert nominal["max_steps"] == ppo.stage_max_episode_steps(stage, terrain)
         assert randomized == nominal
 
 
@@ -1982,10 +2059,10 @@ def test_deterministic_protocol_pillar_settings_are_stage3_only(terrain, stage):
     (0.0, 0.0, np.nextafter(2.2, 0.0), 2.2, 100.0, -1.0, True),
     (0.0, 0.0, 2.0, 2.1, 100.0, -1.0, True),
     (0.0, 0.0, 2.0, 1.9, 1.0, 100.0, False),
-    (None, float("nan"), 2.829, 2.429, 5.625, 5.79, True),
-    (float("inf"), None, 2.429, 2.829, 5.79, 5.625, False),
+    (None, float("nan"), 2.829, 2.429, 5.625, 5.79, False),
+    (float("inf"), None, 2.429, 2.829, 5.79, 5.625, True),
 ])
-def test_stage3_v5_selection_prioritizes_success_then_cleared_reward(
+def test_stage3_v7_selection_prioritizes_success_then_reward(
         old_success, new_success, old_dist, new_dist, old_reward, new_reward, improved):
     import tools.train.train_ppo as ppo
 
@@ -1998,8 +2075,8 @@ def test_stage3_v5_selection_prioritizes_success_then_cleared_reward(
 
 
 @pytest.mark.parametrize("old_version,old_steps,reason", [
-    (3, 500, "extended_stage3_evaluation_horizon"), (4, 900, "upgraded_stage3_selection_protocol"),
-    (5, 900, "upgraded_stage3_selection_protocol"),
+    (3, 500, "upgraded_curriculum_selection_protocol"), (4, 900, "upgraded_curriculum_selection_protocol"),
+    (5, 900, "upgraded_curriculum_selection_protocol"),
 ])
 @pytest.mark.parametrize("changed", [None, "obs_dim", "max_action_delay", "squash_actions", "commands",
                                     "seeds", "friction", "model_path", "terrain_mode", "mode", "control_dt"])
@@ -2022,7 +2099,7 @@ def test_stage3_protocol_migration_preserves_benchmark_identity(old_version, old
 @pytest.mark.parametrize("change", [{"randomize_pillars": False}, {"pillar_density": 0.9},
                                     {"pillar_jitter": 0.03}, {"max_steps": 500}, {"version": 4},
                                     {"version": 5}, {"foot_flatness_penalty": -2.0}])
-def test_stage3_v5_rejects_changed_pillar_benchmark_and_protocol_downgrades(change):
+def test_stage3_v7_rejects_changed_pillar_benchmark_and_protocol_downgrades(change):
     import tools.train.train_ppo as ppo
 
     protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True,
@@ -2256,7 +2333,7 @@ def test_training_heel_metric_log_and_retention_eval_isolation(monkeypatch, tmp_
     assert re.search(r"\| Succ: \d+% \| Fail\(z/t/y/e/c\): \d+/\d+/\d+/\d+/\d+", output)
 
 
-def test_stage3_train_and_eval_runners_use_mixed_spawns_and_900_step_horizon(monkeypatch, tmp_path):
+def test_stage3_train_and_eval_runners_use_mixed_spawns_and_1200_step_horizon(monkeypatch, tmp_path):
     import tools.train.train_ppo as ppo
 
     created = []
@@ -2289,9 +2366,9 @@ def test_stage3_train_and_eval_runners_use_mixed_spawns_and_900_step_horizon(mon
         verbose=False,
     )
     assert result["success"]
-    assert created == [(True, 900), (False, 900)]
-    assert eval_calls[0]["max_steps"] == 900
-    assert result["metrics"]["evaluation_protocol"]["max_steps"] == 900
+    assert created == [(True, 1200), (False, 1200)]
+    assert eval_calls[0]["max_steps"] == 1200
+    assert result["metrics"]["evaluation_protocol"]["max_steps"] == 1200
 
 
 def test_stage3_deterministic_eval_default_extends_reused_runner_timeout(monkeypatch):
@@ -2335,7 +2412,7 @@ def test_stage3_deterministic_eval_default_extends_reused_runner_timeout(monkeyp
             commands=[0.22],
             seeds=[0],
         )
-        assert seen_horizons == [900]
+        assert seen_horizons == [1200]
     finally:
         runner.close()
 
@@ -2404,7 +2481,7 @@ def test_deterministic_rollout_keeps_stage1_guided_commands_closed_loop():
         runner.close()
 
 
-@pytest.mark.parametrize("terrain_mode,expected_limit", [("curriculum", 900), ("flat", 500), ("stairs", 500)])
+@pytest.mark.parametrize("terrain_mode,expected_limit", [("curriculum", 750), ("flat", 500), ("stairs", 500)])
 def test_ppo_training_episode_horizon_is_explicit_and_local(terrain_mode, expected_limit):
     import ast
     import inspect
@@ -2416,7 +2493,8 @@ def test_ppo_training_episode_horizon_is_explicit_and_local(terrain_mode, expect
     limits = [kw.value for kw in training_runner.keywords if kw.arg == "max_episode_steps"]
     assert len(limits) == 1, "Training must explicitly select its episode horizon"
     expression = ast.Expression(body=limits[0])
-    assert eval(compile(expression, "<training horizon>", "eval"), {"terrain_mode": terrain_mode}) == expected_limit
+    assert eval(compile(expression, "<training horizon>", "eval"), {"terrain_mode": terrain_mode, "current_stage": 0,
+                                                               "stage_max_episode_steps": ppo.stage_max_episode_steps}) == expected_limit
     assert inspect.signature(ppo.ParallelSimRunner).parameters["max_episode_steps"].default == 500
 
 

@@ -54,6 +54,10 @@ from sim.env.terrain_curriculum import (
     apply_stair_stage,
     randomize_pillars,
     submerge_pillars,
+    get_stage_config,
+    stage_goal_xy,
+    is_in_goal_zone,
+    check_stage_out_of_bounds,
 )
 from sim.behaviors.active_head_scanner import ActiveHeadScanner
 from sim.behaviors.self_righting import FallClassifier, FallPredictor, SelfRightingController
@@ -290,7 +294,7 @@ class ParallelSimRunner:
         pillar_jitter_xy: float = 0.06,
         pillar_jitter: Optional[float] = None,
         use_nav_planner: bool = False,
-        nav_goal_xy: Tuple[float, float] = (2.0, 0.0),
+        nav_goal_xy: Optional[Tuple[float, float]] = None,
         nav_planner_cfg: Optional[NavPlannerConfig] = None,
         stage3_mixed_spawn: bool = False,
         max_action_delay_steps: int = 0,
@@ -410,6 +414,11 @@ class ParallelSimRunner:
         self.ep_promo_eligible = np.ones(self.num_envs, dtype=bool)
         self.ep_flat_retention = np.zeros(self.num_envs, dtype=bool)
         self.ep_guided_straight = np.zeros(self.num_envs, dtype=bool)
+        self.ep_goal_task = np.zeros(self.num_envs, dtype=bool)
+        self.ep_base_walk_vx = np.zeros(self.num_envs, dtype=np.float32)
+        self.in_goal_zone = np.zeros(self.num_envs, dtype=bool)
+        self.goal_hold_steps = np.zeros(self.num_envs, dtype=np.int32)
+        self.goal_hold_required_steps = max(1, int(round(1.0 / self.control_dt)))
         self.completed_ep_lens: deque = deque(maxlen=100)
         self.completed_distances_x: deque = deque(maxlen=100)
         self.completed_distances_y: deque = deque(maxlen=100)
@@ -495,6 +504,10 @@ class ParallelSimRunner:
         self._randomize_model_dynamics()
 
         self.curriculum_stage = int(stage)
+        self._custom_nav_goal = nav_goal_xy is not None
+        self.nav_goal_xy = (tuple(nav_goal_xy) if self._custom_nav_goal else
+                            stage_goal_xy(self.curriculum_stage) if self.terrain_mode == "curriculum" else
+                            (2.0, 0.0))
         self.terrain_gids = [
             gid
             for gid in range(self.model.ngeom)
@@ -548,7 +561,6 @@ class ParallelSimRunner:
 
         # Hierarchical waypoint navigation planner (L2): auto-ready in curriculum mode for Stage 2 & 3
         self.use_nav_planner = bool(use_nav_planner)
-        self.nav_goal_xy = tuple(nav_goal_xy)
         if self.use_nav_planner or self.terrain_mode == "curriculum":
             eff_nav_cfg = (
                 nav_planner_cfg
@@ -634,6 +646,8 @@ class ParallelSimRunner:
         """Update terrain and obstacle curriculum stage."""
         prev_stage = getattr(self, "curriculum_stage", None)
         self.curriculum_stage = int(stage)
+        if not self._custom_nav_goal and self.terrain_mode == "curriculum":
+            self.nav_goal_xy = stage_goal_xy(self.curriculum_stage)
         if self.terrain_mode == "flat":
             apply_stage(self.model, 0)
             submerge_pillars(self.model)
@@ -657,6 +671,10 @@ class ParallelSimRunner:
             self.completed_heel_rates.clear()
             self.ep_stance_heel_steps[:] = 0
             self.ep_stance_samples[:] = 0
+            self.ep_goal_task[:] = False
+            self.ep_base_walk_vx[:] = 0.0
+            self.in_goal_zone[:] = False
+            self.goal_hold_steps[:] = 0
 
     def _extract_foot_pitches(self) -> np.ndarray:
         """Return world-frame sole pitch angles for the left and right feet."""
@@ -776,6 +794,8 @@ class ParallelSimRunner:
         nav_active = self._nav_active()
         indices = range(self.num_envs) if env_indices is None else env_indices
         for env_idx in indices:
+            if self.in_goal_zone[env_idx]:
+                continue
             if nav_active and not self.ep_flat_retention[env_idx]:
                 continue
             if not self.ep_guided_straight[env_idx] or self.cmd_modes[env_idx] != int(LocomotionMode.WALK):
@@ -811,6 +831,8 @@ class ParallelSimRunner:
         )
 
         for idx_k, env_idx in enumerate(indices):
+            if self.in_goal_zone[env_idx] or self.ep_flat_retention[env_idx]:
+                continue
             d = self.datas[env_idx]
             pos_xy = np.asarray(d.qpos[:2], dtype=np.float32)
             quat_wxyz = np.asarray(d.qpos[3:7], dtype=np.float32)
@@ -983,6 +1005,10 @@ class ParallelSimRunner:
         self.ep_promo_eligible[env_idx] = True
         self.ep_flat_retention[env_idx] = False
         self.ep_guided_straight[env_idx] = False
+        self.in_goal_zone[env_idx] = False
+        self.goal_hold_steps[env_idx] = 0
+        self.ep_goal_task[env_idx] = False
+        self.ep_base_walk_vx[env_idx] = 0.0
         d = self.datas[env_idx]
         mujoco.mj_resetData(self.model, d)
 
@@ -1039,6 +1065,7 @@ class ParallelSimRunner:
         self.last_stage3_commands[env_idx] = 0.0
 
         # Ngẫu nhiên hóa lệnh vận tốc mục tiêu [vx, vy, wz] (hoặc giữ đứng yên nếu stand_still)
+        bucket_mode = "walk"
         if self.stand_still:
             self.commands[env_idx, :] = 0.0
         elif self.ep_flat_retention[env_idx]:
@@ -1051,7 +1078,6 @@ class ParallelSimRunner:
                 ]
                 self.ep_guided_straight[env_idx] = True
         else:
-            bucket_mode = "walk"
             if self.zero_cmd_prob > 0.0 or self.turn_in_place_prob > 0.0:
                 u = float(self.rng.random())
                 if u < self.zero_cmd_prob:
@@ -1094,6 +1120,15 @@ class ParallelSimRunner:
                 self.commands[env_idx, 0] = self.rng.uniform(0.10, 0.25)
                 self.commands[env_idx, 1] = self.rng.uniform(-0.08, 0.08)
                 self.commands[env_idx, 2] = self.rng.uniform(-0.50, 0.50)
+
+        self.ep_goal_task[env_idx] = (
+            self.terrain_mode == "curriculum" and not self.stand_still
+            and not self.ep_flat_retention[env_idx]
+            and self.cmd_modes[env_idx] == int(LocomotionMode.WALK)
+            and (bucket_mode == "walk" or self._nav_active())
+        )
+        if self.ep_goal_task[env_idx] and self.ep_guided_straight[env_idx]:
+            self.ep_base_walk_vx[env_idx] = float(self.commands[env_idx, 0])
 
         self.posture_blend[env_idx] = 0.0
         self.head_err_ema[env_idx] = 0.0
@@ -1537,7 +1572,7 @@ class ParallelSimRunner:
         nav_scan_active = self._nav_active()
         env_nav_active = np.full(self.num_envs, nav_scan_active, dtype=bool) & (~self.ep_flat_retention)
         if nav_scan_active:
-            walk_scan_mask = (self.cmd_modes == int(LocomotionMode.WALK)) & env_nav_active
+            walk_scan_mask = (self.cmd_modes == int(LocomotionMode.WALK)) & env_nav_active & ~self.in_goal_zone
             if np.any(walk_scan_mask):
                 scan_angles = np.array(
                     [
@@ -1607,10 +1642,12 @@ class ParallelSimRunner:
         self.episode_steps += 1
 
         # 4. Extract observations, compute rewards, and check done flags
-        if np.any(env_nav_active):
-            self.update_nav_commands(env_indices=np.where(env_nav_active)[0].tolist())
-        if np.any(self.ep_guided_straight):
-            self.update_straight_guidance_commands(np.where(self.ep_guided_straight)[0].tolist())
+        advancing_nav = env_nav_active & ~self.in_goal_zone
+        advancing_guidance = self.ep_guided_straight & ~self.in_goal_zone
+        if np.any(advancing_nav):
+            self.update_nav_commands(env_indices=np.where(advancing_nav)[0].tolist())
+        if np.any(advancing_guidance):
+            self.update_straight_guidance_commands(np.where(advancing_guidance)[0].tolist())
 
         next_obs = np.empty((self.num_envs, self.obs_dim), dtype=np.float32)
         for i in range(self.num_envs):
@@ -1781,65 +1818,6 @@ class ParallelSimRunner:
             and self.curriculum_stage == 3
             and self._has_active_stairs()
         )
-        reward_dict, weighted_terms = compute_rewards(
-            base_lin_vel=base_lin_vel_body,
-            cmd_lin_vel=cmd_lin_vel,
-            base_ang_vel=base_ang_vel_body,
-            cmd_ang_vel=cmd_ang_vel,
-            proj_gravity=proj_grav,
-            joint_torques=joint_torques,
-            joint_vel=joint_vel,
-            foot_contact=foot_contact,
-            lidar_ranges=lidar_ranges,
-            actions=actions,
-            last_actions=self.last_actions,
-            weights=self.cfg.REWARD_WEIGHTS,
-            d_min=reward_d_min,
-            d_min_dot=reward_d_min_dot,
-            foot_z=sole_clearance,
-            foot_vel_xy=foot_vel_xy,
-            foot_contact_forces=foot_contact_forces,
-            foot_pitch=foot_pitch,
-            root_x=root_x,
-            root_y=root_y,
-            root_z=root_z,
-            terrain_mode=self.terrain_mode,
-            feet_air_time=self.feet_air_time,
-            feet_touchdown=touchdown,
-            current_emotion=self.current_emotions if self.include_emotions else None,
-            qpos_head=qpos_head,
-            joint_pos=joint_pos,
-            cmd_mode=self.cmd_modes,
-            double_support_time=self.double_support_time,
-            last_joint_vel=self.last_joint_vel,
-            current_yaw=current_yaw,
-            target_yaw=target_yaw,
-            enforce_straight_heading=straight_cmd,
-            clock_sin=clock_sin,
-            clock_cos=clock_cos,
-            delta_root_x=accepted_dx,
-            standstill_time=self.standstill_time,
-            swing_valid=swing_valid,
-            return_components=True,
-            posture_blend=(self.posture_blend if self.posture_ramp_s > 0.0 else None),
-            multiplicative_posture_reward=self.multiplicative_posture_reward,
-            head_err_ema=(self.head_err_ema if self.enable_head_ema_penalty else None),
-            action_over_limit_threshold=self.action_over_limit_threshold,
-            stair_start_x=(float(self.stair_min_x) - 0.05 if self._has_active_stairs() else 1.35),
-            head_scan_active=(env_nav_active if np.any(self.ep_flat_retention) else nav_scan_active),
-            stair_corridor_half_w=(float(self.stair_half_w) if curriculum_stairs else None),
-            curriculum_stairs_active=(
-                np.full(self.num_envs, curriculum_stairs, dtype=bool) & (~self.ep_flat_retention)
-                if np.any(self.ep_flat_retention) else curriculum_stairs
-            ),
-        )
-        rewards = reward_dict["total_reward"]
-        self.last_joint_vel[:] = joint_vel
-
-        # Reset air time for feet in contact and update last contact history
-        self.feet_air_time[curr_contact] = 0.0
-        self.last_feet_contact[:] = curr_contact
-
         # Vectorized termination check: fall over, excessive tilt, numerical divergence, or timeout
         grav_z = proj_grav[:, 2]
         diverged = (~pre_step_finite) | np.array([
@@ -1878,38 +1856,38 @@ class ParallelSimRunner:
 
         z_fallen = (root_z < z_fall_threshold)
 
+        stage_cfg = get_stage_config(self.curriculum_stage)
+        edge_fallen = np.zeros(self.num_envs, dtype=bool)
+        corridor_fallen = np.zeros(self.num_envs, dtype=bool)
+        if self.terrain_mode == "curriculum":
+            edge_fallen, corridor_fallen = check_stage_out_of_bounds(
+                root_x, root_y, stage_cfg, stair_min_x=self.stair_min_x,
+                stair_max_x=self.stair_max_x, stair_half_w=self.stair_half_w,
+            )
+            edge_fallen &= ~self.ep_flat_retention
+            corridor_fallen &= ~self.ep_flat_retention
+        elif self.terrain_mode == "stairs":
+            in_stair_x = (root_x >= self.stair_min_x) & (root_x <= self.stair_max_x)
+            edge_fallen = in_stair_x & (np.abs(root_y) > self.stair_half_w + 0.04)
+        elif self.terrain_mode == "hurdles":
+            in_pillar_zone = (root_x >= 0.20) & (root_x <= 1.20)
+            corridor_fallen = in_pillar_zone & (np.abs(root_y) > 0.55)
+
+        goal_candidate = (self.ep_goal_task & is_in_goal_zone(root_x, root_y, stage_cfg)
+                          & ~(z_fallen | tilt_fallen | diverged | edge_fallen | corridor_fallen))
+
         # Heading yaw termination in WALK mode when straight walking is commanded (all stages)
         yaw_err = np.arctan2(np.sin(current_yaw - target_yaw), np.cos(current_yaw - target_yaw))
         yaw_limit = 1.0 if (self.curriculum_stage == 0 or not self._has_active_obstacles()) else 1.35
         yaw_limit = np.where(self.ep_flat_retention, 1.0, yaw_limit)
-        yaw_fallen = is_walk & straight_cmd & (np.abs(yaw_err) > yaw_limit)
+        yaw_fallen = is_walk & straight_cmd & (np.abs(yaw_err) > yaw_limit) & ~goal_candidate
 
-        fallen = z_fallen | tilt_fallen | yaw_fallen | diverged
-
-        edge_fallen = np.zeros(self.num_envs, dtype=bool)
-        if self.terrain_mode == "stairs" or (self.terrain_mode == "curriculum" and self._has_active_stairs()):
-            stair_cfg = STAIR_STAGES[max(0, min(self.curriculum_stage, len(STAIR_STAGES) - 1))]
-            half_w = getattr(self, "stair_half_w", stair_cfg.stair_width / 2.0)
-            min_x = getattr(self, "stair_min_x", 0.08)
-            max_x = getattr(self, "stair_max_x", 1.10)
-            in_stair_x = (root_x >= min_x) & (root_x <= max_x)
-            edge_fallen = in_stair_x & (np.abs(root_y) > (half_w + 0.04)) & (~self.ep_flat_retention)
-            fallen = fallen | edge_fallen
-
-        corridor_fallen = np.zeros(self.num_envs, dtype=bool)
-        if self.terrain_mode == "hurdles":
-            in_pillar_zone = (root_x >= 0.20) & (root_x <= 1.20)
-            corridor_fallen = in_pillar_zone & (np.abs(root_y) > 0.55) & (~self.ep_flat_retention)
-            fallen = fallen | corridor_fallen
-        elif self.terrain_mode == "curriculum" and self._has_active_obstacles():
-            in_pillar_zone = (root_x >= 0.20) & (root_x <= 3.60)
-            corridor_fallen = in_pillar_zone & (np.abs(root_y) > 1.50) & (~self.ep_flat_retention)
-            fallen = fallen | corridor_fallen
+        fallen = z_fallen | tilt_fallen | yaw_fallen | diverged | edge_fallen | corridor_fallen
 
         if self.enable_auto_recovery:
             for i in range(self.num_envs):
                 ctrl = self.recovery_controllers[i]
-                if diverged[i]:
+                if diverged[i] or (self.terrain_mode == "curriculum" and (edge_fallen[i] or corridor_fallen[i])):
                     fallen[i] = True
                 elif fallen[i]:
                     if ctrl.state == SelfRightingController.IDLE:
@@ -1927,14 +1905,109 @@ class ParallelSimRunner:
                     if ctrl.state == SelfRightingController.DONE:
                         ctrl.reset()
 
+        in_goal = goal_candidate & ~fallen
+        self.in_goal_zone[:] = in_goal
+        self.goal_hold_steps[:] = np.where(in_goal, self.goal_hold_steps + 1, 0)
+        self.commands[in_goal] = 0.0
+        self.last_stage3_commands[in_goal] = 0.0
+        next_obs[in_goal, 6:9] = 0.0
+        resume_guided = self.ep_goal_task & ~in_goal & self.ep_guided_straight & (self.commands[:, 0] == 0.0)
+        if np.any(resume_guided):
+            self.commands[resume_guided, 0] = self.ep_base_walk_vx[resume_guided]
+            self.update_straight_guidance_commands(np.where(resume_guided)[0].tolist())
+            next_obs[resume_guided, 6:9] = self.commands[resume_guided]
+        # A navigation episode can also leave the pad during the hold interval.
+        resume_nav = self.ep_goal_task & ~in_goal & env_nav_active & ~advancing_nav
+        if np.any(resume_nav):
+            self.update_nav_commands(np.where(resume_nav)[0].tolist())
+            next_obs[resume_nav, 6:9] = self.commands[resume_nav]
+
+        retention_stop = self.ep_flat_retention & (root_x >= 5.20)
+        self.commands[retention_stop] = 0.0
+        self.ep_guided_straight[retention_stop] = False
+        next_obs[retention_stop, 6:9] = 0.0
+
+        goal_completed = self.ep_goal_task & (self.goal_hold_steps >= self.goal_hold_required_steps) & ~fallen
+        missed_goal = self.ep_goal_task & timeouts & ~fallen & ~goal_completed
+
+        reward_dict, weighted_terms = compute_rewards(
+            base_lin_vel=base_lin_vel_body,
+            cmd_lin_vel=cmd_lin_vel,
+            base_ang_vel=base_ang_vel_body,
+            cmd_ang_vel=cmd_ang_vel,
+            proj_gravity=proj_grav,
+            joint_torques=joint_torques,
+            joint_vel=joint_vel,
+            foot_contact=foot_contact,
+            lidar_ranges=lidar_ranges,
+            actions=actions,
+            last_actions=self.last_actions,
+            weights=self.cfg.REWARD_WEIGHTS,
+            d_min=reward_d_min,
+            d_min_dot=reward_d_min_dot,
+            foot_z=sole_clearance,
+            foot_vel_xy=foot_vel_xy,
+            foot_contact_forces=foot_contact_forces,
+            foot_pitch=foot_pitch,
+            root_x=root_x,
+            root_y=root_y,
+            root_z=root_z,
+            terrain_mode=self.terrain_mode,
+            feet_air_time=self.feet_air_time,
+            feet_touchdown=touchdown,
+            current_emotion=self.current_emotions if self.include_emotions else None,
+            qpos_head=qpos_head,
+            joint_pos=joint_pos,
+            cmd_mode=self.cmd_modes,
+            double_support_time=self.double_support_time,
+            last_joint_vel=self.last_joint_vel,
+            current_yaw=current_yaw,
+            target_yaw=target_yaw,
+            enforce_straight_heading=straight_cmd & ~in_goal,
+            clock_sin=clock_sin,
+            clock_cos=clock_cos,
+            delta_root_x=accepted_dx,
+            standstill_time=self.standstill_time,
+            swing_valid=swing_valid,
+            return_components=True,
+            posture_blend=(self.posture_blend if self.posture_ramp_s > 0.0 else None),
+            multiplicative_posture_reward=self.multiplicative_posture_reward,
+            head_err_ema=(self.head_err_ema if self.enable_head_ema_penalty else None),
+            action_over_limit_threshold=self.action_over_limit_threshold,
+            stair_start_x=(float(self.stair_min_x) - 0.05 if self._has_active_stairs() else 1.35),
+            head_scan_active=env_nav_active & ~in_goal,
+            stair_corridor_half_w=(float(self.stair_half_w) if curriculum_stairs else None),
+            curriculum_stairs_active=(
+                np.full(self.num_envs, curriculum_stairs, dtype=bool) & (~self.ep_flat_retention)
+                if np.any(self.ep_flat_retention) else curriculum_stairs
+            ),
+        )
+        rewards = reward_dict["total_reward"]
+        self.last_joint_vel[:] = joint_vel
+
+        # Reset air time for feet in contact and update last contact history
+        self.feet_air_time[curr_contact] = 0.0
+        self.last_feet_contact[:] = curr_contact
+
         fall_penalty = float(self.cfg.REWARD_WEIGHTS.get("fall_penalty", -15.0))
         fall_penalty_vec = np.where(fallen, fall_penalty, 0.0).astype(np.float32)
         if np.any(fallen):
             rewards = (rewards + fall_penalty_vec).astype(np.float32)
         weighted_terms["fall_penalty"] = fall_penalty_vec
 
-        dones = fallen | timeouts
-        time_outs = timeouts & ~fallen
+        goal_hold_rew = np.where(
+            in_goal, float(self.cfg.REWARD_WEIGHTS.get("goal_hold_reward", 1.0))
+            * np.clip(-proj_grav[:, 2], 0.0, 1.0), 0.0,
+        ).astype(np.float32)
+        goal_bonus = np.where(goal_completed, float(self.cfg.REWARD_WEIGHTS.get("goal_reached_bonus", 25.0)), 0.0).astype(np.float32)
+        miss_pen = np.where(missed_goal, float(self.cfg.REWARD_WEIGHTS.get("miss_goal_penalty", -10.0)), 0.0).astype(np.float32)
+        rewards = (rewards + goal_hold_rew + goal_bonus + miss_pen).astype(np.float32)
+        weighted_terms["goal_hold_reward"] = goal_hold_rew
+        weighted_terms["goal_reached_bonus"] = goal_bonus
+        weighted_terms["miss_goal_penalty"] = miss_pen
+
+        dones = fallen | goal_completed | timeouts
+        time_outs = (timeouts & ~fallen & ~missed_goal) | goal_completed
 
         self.last_actions[:] = actions
         # Rewards above use the previous action. The next (including terminal)
@@ -1972,7 +2045,7 @@ class ParallelSimRunner:
                         self.completed_distances_x.append(float(terminal_distances_x[i]))
                         self.completed_distances_y.append(float(root_y[i]))
                         self.completed_episode_outcomes.append(
-                            (float(self.episode_start_x[i]), float(root_x[i]), bool(fallen[i]))
+                            (float(self.episode_start_x[i]), float(root_x[i]), bool(fallen[i]), bool(goal_completed[i]))
                         )
                         ep_clr = self._episode_swing_clearance(i, bool(active_walk[i]), curr_contact[i])
                         self.completed_swing_clearances.append(ep_clr)
@@ -1981,6 +2054,8 @@ class ParallelSimRunner:
                     self._randomize_model_dynamics()
             fast_info = {
                 "time_outs": time_outs,
+                "goal_reached": goal_completed,
+                "missed_goal": missed_goal,
                 "terminal_reason_counts": {
                     "z": int(np.sum(z_fallen & dones)),
                     "tilt": int(np.sum(tilt_fallen & dones)),
@@ -1988,7 +2063,9 @@ class ParallelSimRunner:
                     "edge": int(np.sum(edge_fallen & dones)),
                     "corridor": int(np.sum(corridor_fallen & dones)),
                     "diverged": int(np.sum(diverged & dones)),
-                    "timeout": int(np.sum(time_outs)),
+                    "timeout": int(np.sum(timeouts & ~fallen & ~missed_goal & ~goal_completed)),
+                    "goal": int(np.sum(goal_completed & dones)),
+                    "miss": int(np.sum(missed_goal & dones)),
                 },
                 "tracking_lin_vel": float(np.mean(reward_dict["tracking_lin_vel"])) if "tracking_lin_vel" in reward_dict else 0.0,
                 "terminal_obs": terminal_obs,
@@ -2012,6 +2089,10 @@ class ParallelSimRunner:
         for i in range(self.num_envs):
             infos[i]["timeout"] = bool(timeouts[i])
             infos[i]["time_outs"] = bool(time_outs[i])
+            infos[i]["goal_reached"] = bool(goal_completed[i])
+            infos[i]["missed_goal"] = bool(missed_goal[i])
+            infos[i]["out_of_bounds"] = bool(edge_fallen[i] or corridor_fallen[i])
+            infos[i]["goal_hold_steps"] = int(self.goal_hold_steps[i])
             infos[i]["edge_fallen"] = bool(edge_fallen[i])
             infos[i]["corridor_fallen"] = bool(corridor_fallen[i])
             infos[i]["yaw_fallen"] = bool(yaw_fallen[i])
@@ -2041,7 +2122,7 @@ class ParallelSimRunner:
                     self.completed_distances_x.append(float(terminal_distances_x[i]))
                     self.completed_distances_y.append(float(root_y[i]))
                     self.completed_episode_outcomes.append(
-                        (float(self.episode_start_x[i]), float(root_x[i]), bool(fallen[i]))
+                        (float(self.episode_start_x[i]), float(root_x[i]), bool(fallen[i]), bool(goal_completed[i]))
                     )
                     ep_clr = self._episode_swing_clearance(i, bool(active_walk[i]), curr_contact[i])
                     self.completed_swing_clearances.append(ep_clr)
@@ -2112,29 +2193,20 @@ class ParallelSimRunner:
         return 0.0
 
     def get_success_rate(self, min_dist: float = 1.5) -> float:
-        """Stage 3 Succ is eligible x0<=0.01 episodes surviving to x>=2.20 and delta-X>=min_dist."""
-        if (
-            self.terrain_mode == "curriculum"
-            and self.curriculum_stage == 3
-            and self._has_active_stairs()
-        ):
-            full_course = [
-                (start_x, end_x, fallen)
-                for start_x, end_x, fallen in self.completed_episode_outcomes
-                if start_x <= 0.01
-            ]
-            if not full_course:
+        """Grade curriculum goal completion, retaining distance grading for other modes."""
+        if self.terrain_mode == "curriculum":
+            records = list(self.completed_episode_outcomes)
+            if self.curriculum_stage == 3 and self._has_active_stairs():
+                records = [rec for rec in records if rec[0] <= 0.01]
+            if not records:
                 return 0.0
-            return float(
-                np.mean(
-                    [
-                        (not fallen)
-                        and end_x >= 2.20
-                        and end_x - start_x >= float(min_dist)
-                        for start_x, end_x, fallen in full_course
-                    ]
-                )
-            )
+            cfg = get_stage_config(self.curriculum_stage)
+            return float(np.mean([
+                (not rec[2]) and (bool(rec[3]) if len(rec) >= 4 else
+                                 rec[1] >= cfg.goal_x - cfg.goal_half_x
+                                 and rec[1] - rec[0] >= float(min_dist))
+                for rec in records
+            ]))
         if len(self.completed_distances_x) > 0:
             return float(sum(1 for d in self.completed_distances_x if d >= min_dist) / len(self.completed_distances_x))
         if self.num_envs == 0:

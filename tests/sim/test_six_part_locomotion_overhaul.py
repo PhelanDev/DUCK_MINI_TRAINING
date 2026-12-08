@@ -580,7 +580,7 @@ class TestPart3EarlyTerminationAndCurriculumGate:
         st, hold = next_stage(
             stage=0,
             ep_len_mean=410.0,
-            mean_distance_x=1.5,
+            mean_distance_x=1.8,
             mean_distance_y=0.30,
             max_lateral_drift_y=0.25,
             hold_count=5,
@@ -592,7 +592,7 @@ class TestPart3EarlyTerminationAndCurriculumGate:
         st, hold = next_stage(
             stage=0,
             ep_len_mean=410.0,
-            mean_distance_x=1.5,
+            mean_distance_x=1.8,
             mean_distance_y=-0.28,
             max_lateral_drift_y=0.25,
             hold_count=5,
@@ -604,7 +604,7 @@ class TestPart3EarlyTerminationAndCurriculumGate:
         st, hold = next_stage(
             stage=0,
             ep_len_mean=410.0,
-            mean_distance_x=1.5,
+            mean_distance_x=1.8,
             mean_distance_y=0.10,
             max_lateral_drift_y=0.25,
             hold_count=0,
@@ -617,7 +617,7 @@ class TestPart3EarlyTerminationAndCurriculumGate:
         st, hold = next_stage(
             stage=0,
             ep_len_mean=410.0,
-            mean_distance_x=1.5,
+            mean_distance_x=1.8,
             mean_distance_y=0.10,
             max_lateral_drift_y=0.25,
             hold_count=9,

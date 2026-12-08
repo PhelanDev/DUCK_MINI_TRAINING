@@ -8,7 +8,7 @@ Controls progression across 4 completely separate dedicated stage maps:
 """
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 import mujoco
 import numpy as np
 
@@ -74,6 +74,14 @@ class Stage:
     stair_x_offset: float = 0.0
     active_pillars: Tuple[str, ...] = ()
     map_name: str = ""
+    goal_x: float = 2.00
+    goal_y: float = 0.0
+    goal_half_x: float = 0.25
+    goal_half_y: float = 0.35
+    track_min_x: float = -0.50
+    track_max_x: float = 2.60
+    corridor_half_y: float = 0.50
+    max_episode_steps: int = 750
 
 
 STAGES: List[Stage] = [
@@ -85,6 +93,9 @@ STAGES: List[Stage] = [
         stair_x_offset=0.0,
         active_pillars=(),
         map_name="map0_flat",
+        goal_x=2.00, goal_y=0.0, goal_half_x=0.25, goal_half_y=0.35,
+        track_min_x=-0.50, track_max_x=2.60, corridor_half_y=0.50,
+        max_episode_steps=750,
     ),
     Stage(
         stage_id=1,
@@ -94,6 +105,9 @@ STAGES: List[Stage] = [
         stair_x_offset=-0.80,
         active_pillars=(),
         map_name="map1_stairs",
+        goal_x=2.60, goal_y=0.0, goal_half_x=0.25, goal_half_y=0.35,
+        track_min_x=-0.50, track_max_x=3.10, corridor_half_y=0.50,
+        max_episode_steps=900,
     ),
     Stage(
         stage_id=2,
@@ -103,6 +117,9 @@ STAGES: List[Stage] = [
         stair_x_offset=0.0,
         active_pillars=ALL_PILLAR_NAMES,
         map_name="map2_slalom_16",
+        goal_x=3.60, goal_y=0.0, goal_half_x=0.25, goal_half_y=0.45,
+        track_min_x=-1.10, track_max_x=4.20, corridor_half_y=1.05,
+        max_episode_steps=1200,
     ),
     Stage(
         stage_id=3,
@@ -112,8 +129,58 @@ STAGES: List[Stage] = [
         stair_x_offset=0.30,
         active_pillars=FRONT_SLALOM_PILLARS,
         map_name="map3_gauntlet",
+        goal_x=3.70, goal_y=0.0, goal_half_x=0.25, goal_half_y=0.35,
+        track_min_x=-1.00, track_max_x=4.25, corridor_half_y=0.95,
+        max_episode_steps=1200,
     ),
 ]
+
+
+def get_stage_config(stage: int) -> Stage:
+    """Resolve a stage using the same clamping as the terrain layout."""
+    return STAGES[max(0, min(int(stage), len(STAGES) - 1))]
+
+
+def stage_goal_xy(stage: int) -> Tuple[float, float]:
+    cfg = get_stage_config(stage)
+    return cfg.goal_x, cfg.goal_y
+
+
+def stage_max_episode_steps(stage: int, terrain_mode: str = "curriculum") -> int:
+    return get_stage_config(stage).max_episode_steps if terrain_mode == "curriculum" else 500
+
+
+def is_in_goal_zone(x, y, stage_cfg: Stage) -> Union[bool, np.ndarray]:
+    """Check the inclusive goal rectangle for scalar or broadcastable coordinates."""
+    inside = ((np.abs(np.asarray(x) - stage_cfg.goal_x) <= stage_cfg.goal_half_x)
+              & (np.abs(np.asarray(y) - stage_cfg.goal_y) <= stage_cfg.goal_half_y))
+    return bool(inside) if inside.ndim == 0 else inside
+
+
+def check_stage_out_of_bounds(
+    x, y, stage_cfg: Stage, *,
+    stair_min_x: Optional[float] = None,
+    stair_max_x: Optional[float] = None,
+    stair_half_w: Optional[float] = None,
+) -> Tuple[Union[bool, np.ndarray], Union[bool, np.ndarray]]:
+    """Return disjoint stair-edge and track-corridor failures, scalar or batched."""
+    x_arr, y_arr = np.broadcast_arrays(np.asarray(x), np.asarray(y))
+    x_oob = (x_arr < stage_cfg.track_min_x) | (x_arr > stage_cfg.track_max_x)
+    edge_oob = np.zeros(x_arr.shape, dtype=bool)
+    if (stage_cfg.stair_step_h > 0.0 and stair_min_x is not None
+            and stair_max_x is not None and stair_half_w is not None):
+        in_stair_x = (x_arr >= stair_min_x) & (x_arr <= stair_max_x)
+        edge_oob = in_stair_x & (np.abs(y_arr) > stair_half_w + 0.04)
+    if stage_cfg.stage_id == 3 and stair_min_x is not None and stair_max_x is not None:
+        corridor_oob = (x_oob
+                        | ((x_arr < stair_min_x) & (np.abs(y_arr) > stage_cfg.corridor_half_y))
+                        | ((x_arr > stair_max_x) & (np.abs(y_arr) > 0.55)))
+    else:
+        corridor_oob = (np.abs(y_arr) > stage_cfg.corridor_half_y) | x_oob
+    corridor_oob = corridor_oob & ~edge_oob
+    if x_arr.ndim == 0:
+        return bool(edge_oob), bool(corridor_oob)
+    return edge_oob, corridor_oob
 
 
 def _apply_stairs_layout(model: mujoco.MjModel, step_h: float, x_offset: float) -> None:
@@ -137,7 +204,7 @@ def _apply_stairs_layout(model: mujoco.MjModel, step_h: float, x_offset: float) 
 def apply_stage(model: mujoco.MjModel, stage: int) -> None:
     """Apply dedicated stage map layout to MuJoCo model geom_pos (idempotent)."""
     stage_idx = max(0, min(int(stage), len(STAGES) - 1))
-    cfg = STAGES[stage_idx]
+    cfg = get_stage_config(stage)
     active_set = set(cfg.active_pillars) if cfg.pillar_scale > 0.0 else set()
 
     for name, base_pos in _BASE_PILLAR_POS.items():
@@ -157,6 +224,25 @@ def apply_stage(model: mujoco.MjModel, stage: int) -> None:
             model.geom_pos[gid, 2] = -0.60
 
     _apply_stairs_layout(model, step_h=cfg.stair_step_h, x_offset=cfg.stair_x_offset)
+
+    z_top = 0.005 if cfg.stair_step_h > 0.0 else 0.0
+    arch_y = min(1.12, max(cfg.goal_half_y + 0.08, cfg.corridor_half_y))
+    lane_x = 0.5 * (cfg.track_min_x + cfg.track_max_x)
+    lane_half_x = 0.5 * (cfg.track_max_x - cfg.track_min_x)
+    visuals = {
+        "arena_goal_pad": ((cfg.goal_x, cfg.goal_y, z_top + 0.001),
+                           (cfg.goal_half_x, cfg.goal_half_y, 0.001)),
+        "arena_goal_left": ((cfg.goal_x + cfg.goal_half_x, arch_y, 1.05), (0.04, 0.04, 1.05)),
+        "arena_goal_right": ((cfg.goal_x + cfg.goal_half_x, -arch_y, 1.05), (0.04, 0.04, 1.05)),
+        "arena_goal_top": ((cfg.goal_x + cfg.goal_half_x, 0.0, 2.08), (0.05, arch_y + 0.04, 0.07)),
+        "arena_lane_left": ((lane_x, cfg.corridor_half_y, 0.001), (lane_half_x, 0.025, 0.001)),
+        "arena_lane_right": ((lane_x, -cfg.corridor_half_y, 0.001), (lane_half_x, 0.025, 0.001)),
+    }
+    for name, (pos, size) in visuals.items():
+        gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
+        if gid != -1:
+            model.geom_pos[gid] = pos
+            model.geom_size[gid] = size
 
 
 def submerge_pillars(model: mujoco.MjModel) -> None:
@@ -315,14 +401,21 @@ def randomize_pillars(
                     if rem_sq > 0.0:
                         model.geom_pos[gid_r, 0] = (1.0 if px_val >= 0 else -1.0) * float(np.sqrt(rem_sq))
 
+    # Apply the radius margin after all gap and spawn-clearance adjustments.
+    for name in active_pillars:
+        gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
+        radius = float(model.geom_size[gid, 0])
+        y_lim = min(corridor_y_lim, 1.20 - radius - 0.02)
+        model.geom_pos[gid, 1] = np.clip(model.geom_pos[gid, 1], -y_lim, y_lim)
+        model.geom_pos[gid, 0] = max(float(model.geom_pos[gid, 0]), -1.20 + radius + 0.02)
     return active_pillars
 
 
 STAGE_MIN_DISTANCE_X: Dict[int, float] = {
-    0: 1.00,  # Stage 0 [Map 0] -> Stage 1: >= 1.00m clean flat walking
-    1: 1.35,  # Stage 1 [Map 1] -> Stage 2: >= 1.35m over +8mm/step bridge
-    2: 1.50,  # Stage 2 [Map 2] -> Stage 3: >= 1.50m slalom weaving through 16 pillars
-    3: 1.80,  # Stage 3 [Map 3]: >= 1.80m full pillars -> +12mm/step gauntlet
+    0: 1.75,
+    1: 2.35,
+    2: 3.35,
+    3: 3.45,
 }
 
 
@@ -358,7 +451,7 @@ def next_stage(
     lateral_met = (abs(float(mean_distance_y)) < float(max_lateral_drift_y))
     clearance_met = True if mean_swing_clearance is None else (float(mean_swing_clearance) >= float(min_swing_clearance))
 
-    min_ep = 400.0 if stage == 0 else 420.0
+    min_ep = 200.0
     condition_met = (ep_len_mean >= min_ep) and dist_met and success_met and lateral_met and clearance_met
 
     if condition_met:
@@ -402,6 +495,8 @@ def next_stair_stage(
     min_swing_clearance: float = 0.014,
 ) -> Tuple[int, int]:
     """Progression evaluator for stair curriculum supporting rew_vx_ratio & foot clearance gating."""
+    if stage < len(STAGES) - 1 and float(ep_len_mean) < (400.0 if stage == 0 else 420.0):
+        return stage, 0
     vel_ratio = (
         rew_vx_ratio
         if rew_vx_ratio is not None

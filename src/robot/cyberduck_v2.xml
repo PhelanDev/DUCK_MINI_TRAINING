@@ -57,7 +57,7 @@
     <!-- Bright High-Tech Studio Arena & Luminous Skybox -->
     <texture type="skybox" builtin="gradient" rgb1="0.32 0.60 0.94" rgb2="0.88 0.94 1.00" mark="random" markrgb="1.0 0.98 0.90" width="512" height="512" />
     <texture name="grid_floor" type="2d" builtin="checker" width="512" height="512" rgb1="0.22 0.27 0.35" rgb2="0.16 0.20 0.27" mark="edge" markrgb="0.32 0.42 0.55" />
-    <material name="floor_mat" texture="grid_floor" texrepeat="24 18" reflectance="0.18" specular="0.35" shininess="0.35" />
+    <material name="floor_mat" texture="grid_floor" texrepeat="14 5" reflectance="0.18" specular="0.35" shininess="0.35" />
     <texture name="arena_wall_tex" type="2d" builtin="checker" width="512" height="512" rgb1="0.86 0.90 0.95" rgb2="0.78 0.84 0.91" mark="edge" markrgb="0.66 0.74 0.84" />
     <material name="arena_wall_mat" texture="arena_wall_tex" texrepeat="8 2" specular="0.35" shininess="0.30" reflectance="0.06" />
     <material name="arena_trim_mat" rgba="0.14 0.17 0.22 1.0" specular="0.60" shininess="0.55" />
@@ -66,6 +66,7 @@
     <material name="arena_window_mat" rgba="0.72 0.89 1.0 0.90" specular="0.95" shininess="0.95" emission="0.45" />
     <material name="arena_pillar_mat" rgba="0.92 0.24 0.28 1.0" specular="0.72" shininess="0.65" />
     <material name="arena_stair_mat" rgba="0.22 0.56 0.84 1.0" specular="0.55" shininess="0.50" />
+    <material name="arena_goal_pad_mat" rgba="0.15 0.95 0.45 0.65" specular="0.7" shininess="0.6" emission="0.35" />
     <material name="arena_exit_mat" rgba="0.16 0.68 0.58 1.0" specular="0.45" shininess="0.40" />
   </asset>
 
@@ -76,65 +77,67 @@
     <light directional="false" diffuse="0.58 0.62 0.70" specular="0.15 0.15 0.15" pos="2.5 0.0 3.8" dir="0 0 -1" castshadow="false" />
     <light directional="true" diffuse="0.48 0.54 0.66" specular="0.20 0.20 0.25" pos="5.5 0.0 2.5" dir="-0.8 0.0 -0.6" castshadow="false" />
 
-    <!-- Enclosed 12m x 9m Studio Arena Floor -->
-    <geom name="floor" type="plane" pos="2.5 0 0" size="6.0 4.5 0.1" material="floor_mat" friction="1.0" />
+    <!-- Enclosed 6.80m x 2.40m Straight Runway Floor -->
+    <geom name="floor" type="plane" pos="2.20 0 0" size="3.40 1.20 0.1" material="floor_mat" friction="1.0" />
 
     <!-- 4 Enclosed Perimeter Walls (collision enabled, clear of 2.0m ToF at spawn) -->
-    <geom name="arena_wall_east" type="box" pos="8.58 0.0 1.30" size="0.08 4.66 1.30" material="arena_wall_mat" contype="1" conaffinity="1" />
-    <geom name="arena_wall_west" type="box" pos="-3.58 0.0 1.30" size="0.08 4.66 1.30" material="arena_wall_mat" contype="1" conaffinity="1" />
-    <geom name="arena_wall_north" type="box" pos="2.50 4.58 1.30" size="6.16 0.08 1.30" material="arena_wall_mat" contype="1" conaffinity="1" />
-    <geom name="arena_wall_south" type="box" pos="2.50 -4.58 1.30" size="6.16 0.08 1.30" material="arena_wall_mat" contype="1" conaffinity="1" />
+    <geom name="arena_wall_east" type="box" pos="5.68 0.0 1.30" size="0.08 1.36 1.30" material="arena_wall_mat" contype="1" conaffinity="1" />
+    <geom name="arena_wall_west" type="box" pos="-1.28 0.0 1.30" size="0.08 1.36 1.30" material="arena_wall_mat" contype="1" conaffinity="1" />
+    <geom name="arena_wall_north" type="box" pos="2.20 1.28 1.30" size="3.56 0.08 1.30" material="arena_wall_mat" contype="1" conaffinity="1" />
+    <geom name="arena_wall_south" type="box" pos="2.20 -1.28 1.30" size="3.56 0.08 1.30" material="arena_wall_mat" contype="1" conaffinity="1" />
 
     <!-- Wall Baseboards & Neon Accent Trim (visual-only) -->
-    <geom name="arena_baseboard_east" type="box" pos="8.49 0.0 0.09" size="0.02 4.50 0.09" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_baseboard_west" type="box" pos="-3.49 0.0 0.09" size="0.02 4.50 0.09" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_baseboard_north" type="box" pos="2.50 4.49 0.09" size="6.00 0.02 0.09" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_baseboard_south" type="box" pos="2.50 -4.49 0.09" size="6.00 0.02 0.09" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_baseboard_east" type="box" pos="5.59 0.0 0.09" size="0.02 1.20 0.09" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_baseboard_west" type="box" pos="-1.19 0.0 0.09" size="0.02 1.20 0.09" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_baseboard_north" type="box" pos="2.20 1.19 0.09" size="3.40 0.02 0.09" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_baseboard_south" type="box" pos="2.20 -1.19 0.09" size="3.40 0.02 0.09" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
 
-    <geom name="arena_led_mid_east" type="box" pos="8.48 0.0 0.95" size="0.015 4.46 0.025" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_led_mid_west" type="box" pos="-3.48 0.0 0.95" size="0.015 4.46 0.025" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_led_mid_north" type="box" pos="2.50 4.48 0.95" size="5.96 0.015 0.025" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_led_mid_south" type="box" pos="2.50 -4.48 0.95" size="5.96 0.015 0.025" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_led_mid_east" type="box" pos="5.59 0.0 0.95" size="0.015 1.20 0.025" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_led_mid_west" type="box" pos="-1.19 0.0 0.95" size="0.015 1.20 0.025" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_led_mid_north" type="box" pos="2.20 1.19 0.95" size="3.40 0.015 0.025" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_led_mid_south" type="box" pos="2.20 -1.19 0.95" size="3.40 0.015 0.025" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
 
-    <geom name="arena_led_top_east" type="box" pos="8.48 0.0 2.48" size="0.015 4.48 0.03" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_led_top_west" type="box" pos="-3.48 0.0 2.48" size="0.015 4.48 0.03" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_led_top_north" type="box" pos="2.50 4.48 2.48" size="5.98 0.015 0.03" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_led_top_south" type="box" pos="2.50 -4.48 2.48" size="5.98 0.015 0.03" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_led_top_east" type="box" pos="5.59 0.0 2.48" size="0.015 1.20 0.03" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_led_top_west" type="box" pos="-1.19 0.0 2.48" size="0.015 1.20 0.03" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_led_top_north" type="box" pos="2.20 1.19 2.48" size="3.40 0.015 0.03" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_led_top_south" type="box" pos="2.20 -1.19 2.48" size="3.40 0.015 0.03" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
 
     <!-- Upper Skylight Panels -->
-    <geom name="arena_win_north_1" type="box" pos="-0.50 4.48 1.92" size="0.80 0.015 0.34" material="arena_window_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_win_north_2" type="box" pos="2.50 4.48 1.92" size="0.80 0.015 0.34" material="arena_window_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_win_north_3" type="box" pos="5.50 4.48 1.92" size="0.80 0.015 0.34" material="arena_window_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_win_south_1" type="box" pos="-0.50 -4.48 1.92" size="0.80 0.015 0.34" material="arena_window_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_win_south_2" type="box" pos="2.50 -4.48 1.92" size="0.80 0.015 0.34" material="arena_window_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_win_south_3" type="box" pos="5.50 -4.48 1.92" size="0.80 0.015 0.34" material="arena_window_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_win_west_1" type="box" pos="-3.48 1.80 1.92" size="0.015 0.90 0.34" material="arena_window_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_win_west_2" type="box" pos="-3.48 -1.80 1.92" size="0.015 0.90 0.34" material="arena_window_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_win_north_1" type="box" pos="-0.10 1.18 1.92" size="0.80 0.015 0.34" material="arena_window_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_win_north_2" type="box" pos="2.20 1.18 1.92" size="0.80 0.015 0.34" material="arena_window_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_win_north_3" type="box" pos="4.50 1.18 1.92" size="0.80 0.015 0.34" material="arena_window_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_win_south_1" type="box" pos="-0.10 -1.18 1.92" size="0.80 0.015 0.34" material="arena_window_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_win_south_2" type="box" pos="2.20 -1.18 1.92" size="0.80 0.015 0.34" material="arena_window_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_win_south_3" type="box" pos="4.50 -1.18 1.92" size="0.80 0.015 0.34" material="arena_window_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_win_west_1" type="box" pos="-1.18 0.6 1.92" size="0.015 0.45 0.34" material="arena_window_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_win_west_2" type="box" pos="-1.18 -0.6 1.92" size="0.015 0.45 0.34" material="arena_window_mat" contype="0" conaffinity="0" group="0" />
 
     <!-- Wall Titanium Pilasters & East Finish Portal -->
-    <geom name="arena_pilaster_n_1" type="box" pos="-1.50 4.47 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_pilaster_n_2" type="box" pos="0.50 4.47 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_pilaster_n_3" type="box" pos="2.50 4.47 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_pilaster_n_4" type="box" pos="4.50 4.47 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_pilaster_n_5" type="box" pos="6.50 4.47 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_pilaster_s_1" type="box" pos="-1.50 -4.47 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_pilaster_s_2" type="box" pos="0.50 -4.47 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_pilaster_s_3" type="box" pos="2.50 -4.47 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_pilaster_s_4" type="box" pos="4.50 -4.47 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_pilaster_s_5" type="box" pos="6.50 -4.47 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_pilaster_n_1" type="box" pos="-0.90 1.18 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_pilaster_n_2" type="box" pos="0.65 1.18 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_pilaster_n_3" type="box" pos="2.20 1.18 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_pilaster_n_4" type="box" pos="3.75 1.18 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_pilaster_n_5" type="box" pos="5.30 1.18 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_pilaster_s_1" type="box" pos="-0.90 -1.18 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_pilaster_s_2" type="box" pos="0.65 -1.18 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_pilaster_s_3" type="box" pos="2.20 -1.18 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_pilaster_s_4" type="box" pos="3.75 -1.18 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_pilaster_s_5" type="box" pos="5.30 -1.18 1.30" size="0.07 0.04 1.30" material="arena_trim_mat" contype="0" conaffinity="0" group="0" />
 
-    <geom name="arena_goal_left" type="box" pos="8.45 1.10 1.05" size="0.04 0.08 1.05" material="arena_neon_gold" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_goal_right" type="box" pos="8.45 -1.10 1.05" size="0.04 0.08 1.05" material="arena_neon_gold" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_goal_top" type="box" pos="8.45 0.0 2.08" size="0.05 1.18 0.07" material="arena_neon_gold" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_goal_left" type="box" pos="3.95 0.95 1.05" size="0.04 0.04 1.05" material="arena_neon_gold" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_goal_right" type="box" pos="3.95 -0.95 1.05" size="0.04 0.04 1.05" material="arena_neon_gold" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_goal_top" type="box" pos="3.95 0.0 2.08" size="0.05 0.99 0.07" material="arena_neon_gold" contype="0" conaffinity="0" group="0" />
+
+    <geom name="arena_goal_pad" type="box" pos="3.70 0.0 0.001" size="0.25 0.35 0.001" material="arena_goal_pad_mat" contype="0" conaffinity="0" group="0" />
 
     <!-- Floor Track Borders, Start Pad, and Distance Markers (visual-only) -->
-    <geom name="arena_lane_left" type="box" pos="2.50 1.35 0.001" size="3.50 0.025 0.001" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_lane_right" type="box" pos="2.50 -1.35 0.001" size="3.50 0.025 0.001" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_lane_left" type="box" pos="1.625 0.95 0.001" size="2.625 0.025 0.001" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_lane_right" type="box" pos="1.625 -0.95 0.001" size="2.625 0.025 0.001" material="arena_neon_cyan" contype="0" conaffinity="0" group="0" />
     <geom name="arena_start_pad" type="box" pos="0.0 0.0 0.0008" size="0.16 0.22 0.0008" material="arena_neon_gold" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_mark_1m" type="box" pos="1.00 0.0 0.0008" size="0.015 0.45 0.0008" material="arena_neon_gold" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_mark_2m" type="box" pos="2.00 0.0 0.0008" size="0.015 0.45 0.0008" material="arena_neon_gold" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_mark_3m" type="box" pos="3.00 0.0 0.0008" size="0.015 0.45 0.0008" material="arena_neon_gold" contype="0" conaffinity="0" group="0" />
-    <geom name="arena_mark_4m" type="box" pos="4.00 0.0 0.0008" size="0.015 0.45 0.0008" material="arena_neon_gold" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_mark_1m" type="box" pos="1.00 0.0 0.0008" size="0.015 0.35 0.0008" material="arena_neon_gold" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_mark_2m" type="box" pos="2.00 0.0 0.0008" size="0.015 0.35 0.0008" material="arena_neon_gold" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_mark_3m" type="box" pos="3.00 0.0 0.0008" size="0.015 0.35 0.0008" material="arena_neon_gold" contype="0" conaffinity="0" group="0" />
+    <geom name="arena_mark_4m" type="box" pos="4.00 0.0 0.0008" size="0.015 0.35 0.0008" material="arena_neon_gold" contype="0" conaffinity="0" group="0" />
 
     <!-- 16 Tall Slalom Pillars (height 0.56m > 0.3335m brow head_tof height) -->
     <geom name="pillar_l1_left" type="cylinder" size="0.06 0.28" pos="0.68 0.42 0.28" material="arena_pillar_mat" contype="1" conaffinity="1"/>

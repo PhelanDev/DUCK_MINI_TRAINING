@@ -149,10 +149,10 @@ Notes for importing and training the robot in Isaac Sim or Isaac Lab are in [doc
 
 ## Current status
 
-- Branch and state: `wip/stage3-architecture` (following `b427c436`); `src/robot/cyberduck_v2.xml` and `duck.py` are unchanged, and local checkpoints under `models/checkpoints/` remain untracked.
-- Completed work: synced Stage 3 navigation + MuJoCo `mj_setConst` BVH refresh + head-scan rate limiting in `interactive_viewer.py` (`set_stage`/`evaluate_deterministic_rollout` refreshed too), added `r_upright`-gated `foot_flatness_penalty` and `Heel%` telemetry (protocol `v6`), and added `--stage3-flat-retention-prob` + head-action centering during active ToF scan.
-- Benchmark and verification: Stage 3 DR benchmark rated `cyberduck_v2_iter4000.pt` and `iter4400.pt` at `23/24` (`95.8%`, `exit>=3.16m`) vs `iter4600.pt` at `21/24` (`87.5%`), exposing heel-walking (`73.7%–76.3%` stance heel pitch) and Stage 0 forgetting; full `tests/robot tests/sim tests/hardware` `1094 passed` (`verify_model.py --steps 1000` PASS), and headless Stage 3 viewer probes on `iter4000`/`iter4400` completed without falls (`4.22m`/`4.31m`).
-- Next step: fine-tune Stage 3 from `cyberduck_v2_iter4000.pt` with `--reset-optimizer-on-resume --stage3-flat-retention-prob 0.10` to cure heel-walking and restore Stage 0 stand/walk before accepting V2 weights.
+- Branch and state: `wip/stage3-architecture` (following `3a87f633`); robot kinematics/actuators/sensors in `src/robot/cyberduck_v2.xml` and `duck.py` are unchanged, arena geometry uses a `6.80m x 2.40m` straight runway (`x in [-1.20, 5.60]`, `y in [-1.20, 1.20]`), and local checkpoints under `models/checkpoints/` remain untracked.
+- Completed work: implemented single-source per-stage goals (`Stage 0: 2.0m`, `Stage 1: 2.6m`, `Stage 2: 3.6m`, `Stage 3: 3.7m`), strict corridor/edge out-of-bounds termination, 1.0s stop-and-hold goal completion (`+25.0` bonus with bootstrap) vs timeout miss (`-10.0` penalty, no bootstrap), dynamic `arena_goal_pad`/finish-arch/lane visuals, PPO protocol `v7`, and viewer PASS/FAIL grading across headless/OpenCV/passive viewers.
+- Benchmark and verification: `verify_model.py --steps 1000` PASS, full `tests/robot tests/sim tests/hardware` `1299 passed` after fixing `next_stair_stage()` horizon gating, and live MuJoCo probes confirmed Stage 0–3 visual placement, `head_tof=2.0m` at spawn, OOB fail, 50-step goal win/miss rewards, and `cyberduck_v2_iter4000.pt`/`iter4400.pt` stopping just shy of `[3.45, 3.95]` (`x=3.334m`/`3.419m`, `FAIL:MISSED_GOAL`) prior to fine-tuning under the new goal reward.
+- Next step: review changes, optionally push `wip/stage3-architecture`, and fine-tune/train on the straight-runway curriculum with `foot_flatness_penalty` and strict goal grading (`--stage3-flat-retention-prob 0.10`).
 
 ## License
 

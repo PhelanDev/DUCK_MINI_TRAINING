@@ -39,8 +39,8 @@ def test_lidar_d_min_dot_ignores_miss_acquisition_and_bounds_closing_speed():
         assert sim.d_min_dot[0] == pytest.approx(0.0)
 
         # 3. Ray miss transition: prev was tracking an obstacle (prev_d_min = 0.5), next step loses ray to 2.0 (curr_d_min >= 1.99)
-        # Move robot lateral out of corridor so all LiDAR rays return cutoff 2.0
-        sim.datas[0].qpos[1] = 3.0
+        # Use the clear east end of the runway, safely inside the enclosed walls.
+        sim.datas[0].qpos[:2] = [5.30, 0.0]
         mujoco.mj_forward(sim.model, sim.datas[0])
         sim.prev_d_min[:] = 0.50
         sim.step(actions)

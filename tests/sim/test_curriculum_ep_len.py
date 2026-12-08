@@ -385,7 +385,7 @@ def test_fast_terminal_reason_counts_mask_dones_and_separate_timeouts(monkeypatc
         _, _, dones, info = runner.step_arrays(np.zeros((3, runner.action_dim), dtype=np.float32))
         is_terminal_fall = not recovery or reason == "diverged"
         assert dones.tolist() == [is_terminal_fall, True, False]
-        expected = dict.fromkeys(("z", "tilt", "yaw", "edge", "corridor", "diverged", "timeout"), 0)
+        expected = dict.fromkeys(("z", "tilt", "yaw", "edge", "corridor", "diverged", "timeout", "goal", "miss"), 0)
         for key in reason.split("_"):
             expected[key] = int(is_terminal_fall)
         expected["timeout"] = 1

@@ -21,6 +21,81 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 
+@pytest.mark.parametrize("stage", range(4))
+@pytest.mark.parametrize("control_dt", [0.02, 0.04])
+def test_viewer_uses_stage_goal_holds_stop_and_resets(stage, control_dt):
+    from sim.env.terrain_curriculum import stage_goal_xy, get_stage_config
+    from tools.robot import interactive_viewer as iv
+
+    model, data, _ = iv._setup_viewer_scene("src/robot/cyberduck_v2.xml", 0.002, stage, False, "stand")
+    ctx = iv._init_viewer_nav_context(model, object(), True, stage=stage, control_dt=control_dt)
+    assert ctx["nav_goal_xy"] == stage_goal_xy(stage)
+    assert ctx["stage_cfg"] == get_stage_config(stage)
+    assert ctx["stage"] == stage
+    assert ctx["goal_hold_required_steps"] == round(1 / control_dt)
+    data.qpos[:2] = stage_goal_xy(stage)
+    ctx["last_stage3_cmd"][:] = 1
+    for tick in range(1, ctx["goal_hold_required_steps"] + 1):
+        status = iv._update_viewer_goal_grade(model, data, ctx, (0.22, 0, 0))
+        assert status == ("PASS" if tick == ctx["goal_hold_required_steps"] else "HOLD")
+        cmd, scan, _ = iv._step_viewer_nav(model, data, ctx, tick * control_dt, (0.22, 0, 0))
+        assert cmd == (0, 0, 0) and scan is None
+        np.testing.assert_array_equal(ctx["last_stage3_cmd"], 0)
+    assert ctx["goal_reached"]
+    iv._reset_viewer_nav_state(ctx)
+    assert ctx["goal_hold_steps"] == 0
+    assert not ctx["in_goal_zone"] and not ctx["goal_reached"]
+    assert not ctx["out_of_bounds"] and ctx["fail_reason"] is None
+
+
+@pytest.mark.parametrize("stage,xy,reason", [
+    (0, (-0.51, 0), "OUT_OF_BOUNDS"), (1, (0.8, 0.495), "OUT_OF_BOUNDS"),
+    (2, (0, 1.06), "OUT_OF_BOUNDS"), (3, (4.1, 0.56), "OUT_OF_BOUNDS"),
+    (0, (0, 0), "FALLEN"),
+])
+def test_viewer_reports_track_failure_and_falls(stage, xy, reason):
+    from tools.robot import interactive_viewer as iv
+
+    model, data, _ = iv._setup_viewer_scene("src/robot/cyberduck_v2.xml", 0.002, stage, False, "stand")
+    ctx = iv._init_viewer_nav_context(model, object(), False, stage=stage)
+    data.qpos[:2] = xy
+    if reason == "FALLEN":
+        data.qpos[2] = 0.05
+    assert iv._update_viewer_goal_grade(model, data, ctx, (0.2, 0, 0)) == "FAIL:" + reason
+    assert ctx["out_of_bounds"] is (reason == "OUT_OF_BOUNDS")
+    assert ctx["fail_reason"] == reason
+
+
+def test_viewer_leaving_goal_restarts_hold_from_zero():
+    from tools.robot import interactive_viewer as iv
+
+    model, data, _ = iv._setup_viewer_scene("src/robot/cyberduck_v2.xml", 0.002, 0, False, "stand")
+    ctx = iv._init_viewer_nav_context(model, object(), False)
+    data.qpos[0] = 2
+    assert iv._update_viewer_goal_grade(model, data, ctx, (0.2, 0, 0)) == "HOLD"
+    data.qpos[0] = 1.7
+    assert iv._update_viewer_goal_grade(model, data, ctx, (0.2, 0, 0)) == "WALK"
+    assert ctx["goal_hold_steps"] == 0 and not ctx["in_goal_zone"]
+    data.qpos[0] = 2
+    iv._update_viewer_goal_grade(model, data, ctx, (0.2, 0, 0))
+    assert ctx["goal_hold_steps"] == 1
+
+
+@pytest.mark.parametrize("policy_active", [False, True])
+def test_headless_returns_strict_grade_metrics(monkeypatch, policy_active):
+    from tools.robot import interactive_viewer as iv
+
+    monkeypatch.setattr(iv, "load_viewer_policy", lambda *a, **k: object())
+    monkeypatch.setattr(iv, "resolve_viewer_model_path", lambda *a: "src/robot/cyberduck_v2.xml")
+    monkeypatch.setattr(iv, "policy_step", lambda *a: np.zeros(8, dtype=np.float32))
+    metrics = iv.run_simulation_headless(duration=0.1, policy_path="mock.pt" if policy_active else None,
+                                        auto_reset=False)
+    assert metrics["goal_reached"] is False and metrics["out_of_bounds"] is False
+    assert metrics["fail_reason"] == ("MISSED_GOAL" if policy_active else None)
+    assert metrics["task_status"] == ("FAIL:MISSED_GOAL" if policy_active else "STABLE")
+    assert isinstance(metrics["final_x"], float) and isinstance(metrics["final_y"], float)
+
+
 @pytest.mark.parametrize("stage,use_nav,stage3", [(3, True, True), (0, True, False), (3, False, False)])
 def test_stage3_viewer_nav_geometry_and_config_contract(stage, use_nav, stage3):
     import mujoco
@@ -29,7 +104,7 @@ def test_stage3_viewer_nav_geometry_and_config_contract(stage, use_nav, stage3):
 
     model = mujoco.MjModel.from_xml_path(os.path.join(PROJECT_ROOT, "src/robot/cyberduck_v2.xml"))
     apply_stage(model, stage)
-    ctx = _init_viewer_nav_context(model, object(), use_nav, control_dt=0.04)
+    ctx = _init_viewer_nav_context(model, object(), use_nav, control_dt=0.04, stage=stage)
     active_stairs = [
         gid for gid in range(model.ngeom)
         if (("stair" in (name := mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, gid) or ""))

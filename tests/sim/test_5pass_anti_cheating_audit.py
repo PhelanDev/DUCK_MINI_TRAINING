@@ -1007,7 +1007,7 @@ def test_audit_15_six_part_locomotion_overhaul():
     stage_drift, hold_drift = next_stage(
         stage=0,
         ep_len_mean=450.0,
-        mean_distance_x=1.5,
+        mean_distance_x=1.8,
         mean_distance_y=0.28,
         hold_count=5,
     )
@@ -1016,7 +1016,7 @@ def test_audit_15_six_part_locomotion_overhaul():
     stage_ok, hold_ok = next_stage(
         stage=0,
         ep_len_mean=450.0,
-        mean_distance_x=1.5,
+        mean_distance_x=1.8,
         mean_distance_y=0.10,
         hold_count=9,
         hold_iters=10,

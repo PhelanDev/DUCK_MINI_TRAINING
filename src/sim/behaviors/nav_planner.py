@@ -158,7 +158,7 @@ class LidarWaypointPlanner:
         eff_fwd_clearance = float(np.min(eff_ranges[1:4]))
         clearance_scale = float(np.clip(eff_fwd_clearance / max(self.cfg.safe_dist, 1e-4), 0.35, 1.0))
         heading_scale = max(0.0, float(np.cos(target_steer)))
-        dist_scale = min(1.0, dist)
+        dist_scale = min(1.0, max(0.55, dist))
 
         vx = float(np.clip(self.cfg.max_vx * clearance_scale * heading_scale * dist_scale, 0.0, self.cfg.max_vx))
         if continuous_steering:

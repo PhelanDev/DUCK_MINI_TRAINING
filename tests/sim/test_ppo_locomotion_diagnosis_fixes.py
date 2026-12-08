@@ -278,23 +278,23 @@ def test_deterministic_evaluation_counts_terminal_step_and_restores_state():
     torch.testing.assert_close(torch.get_rng_state(), torch_rng)
 
 
-@pytest.mark.parametrize("start_x,end_x,done,timeout,survival,success", [
-    (0.0, 2.20, True, True, 1.0, 1.0),
-    (0.5, 2.20, True, True, 1.0, 0.0),
-    (0.4, 2.20, True, True, 1.0, 1.0),
-    (0.0, np.nextafter(2.20, 0.0), True, True, 1.0, 0.0),
-    (0.0, 2.8, True, False, 0.0, 0.0),
-    (0.0, 2.8, True, None, 0.0, 0.0),
-    (0.0, 2.20, False, None, 1.0, 1.0),
+@pytest.mark.parametrize("stage", range(4))
+@pytest.mark.parametrize("start_x,end_x,done,timeout,goal,survival,success", [
+    (0.0, 3.70, True, True, True, 1.0, 1.0),
+    (0.5, 3.70, True, True, True, 1.0, 1.0),
+    (0.0, 3.70, True, True, False, 1.0, 0.0),
+    (0.0, 3.70, True, False, False, 0.0, 0.0),
+    (0.0, 3.70, True, None, None, 0.0, 0.0),
+    (0.0, 3.70, False, None, True, 1.0, 0.0),
 ])
-def test_deterministic_evaluation_details_use_survival_world_goal_and_episode_progress(
-        start_x, end_x, done, timeout, survival, success):
+def test_deterministic_evaluation_details_use_terminal_goal_flag(
+        stage, start_x, end_x, done, timeout, goal, survival, success):
     from tools.train.train_ppo import ActorCritic, RunningMeanStd, evaluate_deterministic_rollout
 
     model = ActorCritic(obs_dim=3, action_dim=2, hidden_dim=8)
     rms = RunningMeanStd(3)
     runner = SimpleNamespace(num_envs=1, rng=np.random.default_rng(42), friction_range=(1, 2),
-        curriculum_stage=3, datas=[SimpleNamespace(qpos=np.array([start_x]))], commands=np.zeros((1, 3)))
+        curriculum_stage=stage, datas=[SimpleNamespace(qpos=np.array([start_x]))], commands=np.zeros((1, 3)))
 
     def reset():
         runner.datas[0].qpos[0] = start_x
@@ -305,11 +305,13 @@ def test_deterministic_evaluation_details_use_survival_world_goal_and_episode_pr
         info = {"terminal_distances_x": [end_x - start_x]}
         if timeout is not None:
             info["time_outs"] = [timeout]
+        if goal is not None:
+            info["goal_reached"] = [goal]
         return np.zeros((1, 3)), np.array([2.0]), np.array([done]), info
 
     runner.reset, runner.step_arrays = reset, step
     runner._extract_obs = lambda i: np.zeros(3)
-    options = dict(model=model, obs_rms=rms, model_path="unused", stage=3, eval_runner=runner,
+    options = dict(model=model, obs_rms=rms, model_path="unused", stage=stage, eval_runner=runner,
                    max_steps=2, num_episodes=1)
     dist, reward, details = evaluate_deterministic_rollout(**options, return_details=True)
     assert dist == pytest.approx(end_x - start_x) and reward == 2.0
