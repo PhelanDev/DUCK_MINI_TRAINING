@@ -149,10 +149,10 @@ Notes for importing and training the robot in Isaac Sim or Isaac Lab are in [doc
 
 ## Current status
 
-- Branch and state: `wip/stage3-architecture` (following `3cefa1fb`); `src/robot/cyberduck_v2.xml` and `duck.py` are unchanged, and local checkpoints under `models/checkpoints/` remain untracked.
-- Completed work: Stage 3 deterministic evaluation now uses protocol `v5` with success-first then cleared-reward `best.pt` selection (migrating `v3`/`v4` baselines), adaptive KL LR braking at `1.5 * target_kl`, `--reset-optimizer-on-resume` LR clamping, `--snapshot-interval`, and `--pillar-refresh-interval`.
-- Benchmark and verification: offline Stage 3 1500-step randomized-pillar + DR eval measured `cyberduck_v2_ppo.pt` (iter 3100) at `21/24` (`87.5%`, `exit>=3.16m`) vs stale `cyberduck_v2_best.pt` (iter 1045) at `11/24` (`45.8%`); targeted PPO/pillar suite `243 passed`, full `tests/robot tests/sim tests/hardware` `1024 passed` plus `7 passed` layout contract with `safe.directory`, and `verify_model.py --steps 1000` passed.
-- Next step: back up `cyberduck_v2_ppo.pt` (iter 3100) and resume Stage 3 polish with `--reset-optimizer-on-resume --learning-rate 1.5e-4 --max-lr 2e-4 --target-kl 0.012 --snapshot-interval 100 --pillar-refresh-interval 5`.
+- Branch and state: `wip/stage3-architecture` (following `b427c436`); `src/robot/cyberduck_v2.xml` and `duck.py` are unchanged, and local checkpoints under `models/checkpoints/` remain untracked.
+- Completed work: synced Stage 3 navigation + MuJoCo `mj_setConst` BVH refresh + head-scan rate limiting in `interactive_viewer.py` (`set_stage`/`evaluate_deterministic_rollout` refreshed too), added `r_upright`-gated `foot_flatness_penalty` and `Heel%` telemetry (protocol `v6`), and added `--stage3-flat-retention-prob` + head-action centering during active ToF scan.
+- Benchmark and verification: Stage 3 DR benchmark rated `cyberduck_v2_iter4000.pt` and `iter4400.pt` at `23/24` (`95.8%`, `exit>=3.16m`) vs `iter4600.pt` at `21/24` (`87.5%`), exposing heel-walking (`73.7%–76.3%` stance heel pitch) and Stage 0 forgetting; full `tests/robot tests/sim tests/hardware` `1094 passed` (`verify_model.py --steps 1000` PASS), and headless Stage 3 viewer probes on `iter4000`/`iter4400` completed without falls (`4.22m`/`4.31m`).
+- Next step: fine-tune Stage 3 from `cyberduck_v2_iter4000.pt` with `--reset-optimizer-on-resume --stage3-flat-retention-prob 0.10` to cure heel-walking and restore Stage 0 stand/walk before accepting V2 weights.
 
 ## License
 

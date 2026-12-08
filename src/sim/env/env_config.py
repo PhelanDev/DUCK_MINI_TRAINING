@@ -191,6 +191,7 @@ class MicroDuck8DoFConfig:
             "joint_acc_penalty": -0.01,
             "action_rate_penalty": -0.10,
             "foot_slip_penalty": -2.5,
+            "foot_flatness_penalty": -4.0,
             "backward_vel_penalty": -2.0,
             "foot_contact": 1.0,
             "double_support_penalty": -1.2,
@@ -675,6 +676,27 @@ def compute_foot_clearance_and_stumble(
     return rew_clearance.astype(np.float32), pen_stumble.astype(np.float32)
 
 
+def compute_foot_flatness_penalty(
+    foot_pitch: np.ndarray,
+    in_contact: np.ndarray,
+    tol_rad: float = 0.035,
+    heel_scale: float = 1.5,
+    quad_scale: float = 3.0,
+    swing_scale: float = 0.20,
+) -> Union[float, np.ndarray]:
+    """Penalize tilted feet outside a deadband, with extra weight on heel walking."""
+    pitch = np.asarray(foot_pitch, dtype=np.float32)
+    heel_excess = np.maximum(np.float32(0.0), -pitch - np.float32(tol_rad))
+    toe_excess = np.maximum(np.float32(0.0), pitch - np.float32(tol_rad))
+    per_foot = np.float32(heel_scale) * (
+        heel_excess + np.float32(quad_scale) * np.square(heel_excess)
+    ) + (toe_excess + np.float32(quad_scale) * np.square(toe_excess))
+    contact_w = np.where(np.asarray(in_contact, dtype=bool), np.float32(1.0), np.float32(swing_scale))
+    if pitch.ndim <= 1:
+        return float(np.sum(per_foot * contact_w, axis=-1))
+    return np.sum(per_foot * contact_w, axis=-1).astype(np.float32)
+
+
 def compute_rewards(
     base_lin_vel: np.ndarray,
     cmd_lin_vel: np.ndarray,
@@ -718,10 +740,11 @@ def compute_rewards(
     head_err_ema: Optional[np.ndarray] = None,
     action_over_limit_threshold: Optional[float] = None,
     stair_start_x: float = 1.35,
-    head_scan_active: bool = False,
+    head_scan_active: Union[bool, np.ndarray] = False,
     enforce_straight_heading: Optional[Union[bool, np.ndarray]] = None,
     stair_corridor_half_w: Optional[float] = None,
-    curriculum_stairs_active: bool = False,
+    curriculum_stairs_active: Union[bool, np.ndarray] = False,
+    foot_pitch: Optional[np.ndarray] = None,
 ) -> Union[
     Dict[str, Union[float, np.ndarray]],
     Tuple[Dict[str, Union[float, np.ndarray]], Dict[str, Union[float, np.ndarray]]],
@@ -744,6 +767,8 @@ def compute_rewards(
     f_contact = np.asarray(foot_contact, dtype=np.float32)
 
     is_batch = base_lin.ndim > 1
+    scan_mask = np.asarray(head_scan_active, dtype=bool)
+    stairs_active_mask = np.asarray(curriculum_stairs_active, dtype=bool)
     use_runner_contract = (
         (delta_root_x is not None)
         or (standstill_time is not None)
@@ -959,8 +984,11 @@ def compute_rewards(
     # 2. Angular velocity tracking around Z axis
     ang_err_sq = np.square(base_ang[..., 2] - cmd_yaw_rate)
     r_track_ang_vel = np.exp(-ang_err_sq / 0.25)
-    if d_min is not None and not head_scan_active:
-        r_track_ang_vel = r_track_ang_vel * ang_vel_mask(d_min)
+    if d_min is not None:
+        if is_batch and scan_mask.ndim > 0:
+            r_track_ang_vel = r_track_ang_vel * np.where(scan_mask, np.float32(1.0), ang_vel_mask(d_min))
+        elif not head_scan_active:
+            r_track_ang_vel = r_track_ang_vel * ang_vel_mask(d_min)
 
     # 3. Upright posture reward (gravity projection along body Z should be -1.0)
     grav_err_sq = (
@@ -1110,6 +1138,25 @@ def compute_rewards(
     else:
         r_foot_slip = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
 
+    if foot_pitch is not None:
+        in_contact_flat = (
+            np.abs(np.asarray(foot_contact_forces, dtype=np.float32)[..., 2]) > np.float32(1.0)
+            if foot_contact_forces is not None else (f_contact[..., :2] > np.float32(0.5))
+        )
+        r_foot_flatness = compute_foot_flatness_penalty(foot_pitch, in_contact_flat)
+        if is_batch:
+            r_foot_flatness = np.where(
+                walk_mode_mask,
+                r_foot_flatness * np.asarray(r_upright, dtype=np.float32),
+                np.float32(0.0),
+            ).astype(np.float32)
+        elif not walk_mode_mask:
+            r_foot_flatness = 0.0
+        else:
+            r_foot_flatness = float(np.float32(r_foot_flatness) * np.float32(r_upright))
+    else:
+        r_foot_flatness = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
+
     r_centering = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
     if terrain_mode == "stairs" and root_y is not None:
         y_pos = np.asarray(root_y, dtype=np.float32)
@@ -1127,7 +1174,7 @@ def compute_rewards(
 
     # The gauntlet bonus is earned on the stairs with accepted world-X progress,
     # not by matching a slow avoidance command anywhere in the slalom.
-    if curriculum_stairs_active and root_x is not None:
+    if np.any(stairs_active_mask) and root_x is not None:
         on_stairs = np.asarray(root_x, dtype=np.float32) >= np.float32(stair_start_x)
         if is_batch:
             speed_gate = (active_walk & (vel_x > np.float32(0.05)) & (dx > 0.0) & on_stairs).astype(np.float32)
@@ -1144,7 +1191,7 @@ def compute_rewards(
     else:
         r_stair_speed_match = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
 
-    if curriculum_stairs_active:
+    if np.any(stairs_active_mask):
         if is_batch:
             r_stage3_pivot = (
                 (cmd_x <= np.float32(0.05))
@@ -1171,6 +1218,12 @@ def compute_rewards(
     else:
         r_stair_ascent = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
 
+    if is_batch and stairs_active_mask.ndim > 0:
+        r_centering = np.where(stairs_active_mask, r_centering, np.float32(0.0)).astype(np.float32)
+        r_stair_speed_match = np.where(stairs_active_mask, r_stair_speed_match, np.float32(0.0)).astype(np.float32)
+        r_stage3_pivot = np.where(stairs_active_mask, r_stage3_pivot, np.float32(0.0)).astype(np.float32)
+        r_stair_ascent = np.where(stairs_active_mask, r_stair_ascent, np.float32(0.0)).astype(np.float32)
+
     # 11. Emotion head posture tracking reward & head position deviation penalty
     head = None
     if qpos_head is not None:
@@ -1181,7 +1234,7 @@ def compute_rewards(
     r_emotion = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
     r_head_pos_penalty = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
 
-    if head is not None and not head_scan_active:
+    if head is not None and np.any(~scan_mask):
         if current_emotion is not None:
             if is_batch:
                 emo_indices = np.asarray(current_emotion, dtype=np.int32).ravel()
@@ -1206,6 +1259,22 @@ def compute_rewards(
             r_head_pos_penalty = pen_head.astype(np.float32)
         else:
             r_head_pos_penalty = float(pen_head)
+
+    if np.any(scan_mask):
+        if actions is not None:
+            head_actions = np.asarray(actions, dtype=np.float32)[..., :2]
+            scan_head_penalty = np.float32(0.25) * (
+                np.square(head_actions[..., 0]) + np.float32(2.0) * np.square(head_actions[..., 1])
+            )
+            scan_head_penalty = np.where(walk_mode_mask, scan_head_penalty, np.float32(0.0))
+        else:
+            scan_head_penalty = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
+        if is_batch:
+            r_emotion = np.where(scan_mask, np.float32(0.0), r_emotion).astype(np.float32)
+            r_head_pos_penalty = np.where(scan_mask, scan_head_penalty, r_head_pos_penalty).astype(np.float32)
+        else:
+            r_emotion = 0.0
+            r_head_pos_penalty = float(scan_head_penalty)
 
     if head_err_ema is not None:
         ema_arr = np.asarray(head_err_ema, dtype=np.float32)
@@ -1439,6 +1508,7 @@ def compute_rewards(
         "action_rate_penalty": weights.get("action_rate_penalty", -0.10) * r_action_rate_penalty,
         "backward_vel_penalty": weights.get("backward_vel_penalty", -2.0) * r_backward_vel,
         "foot_slip_penalty": weights.get("foot_slip_penalty", -2.5) * r_foot_slip,
+        "foot_flatness_penalty": weights.get("foot_flatness_penalty", -4.0) * r_foot_flatness,
         "obstacle_avoidance": weights.get("obstacle_avoidance", 0.2) * r_obstacle,
         "corridor_clearance": weights.get("corridor_clearance", 0.4) * r_corridor_clearance,
         "foot_clearance": weights.get("foot_clearance", 100.0) * r_clearance,
@@ -1446,7 +1516,7 @@ def compute_rewards(
         "stumble": weights.get("stumble", 1.5) * r_stumble,
         "w_centering": weights.get("w_centering", 1.5) * r_centering if (terrain_mode == "stairs" or stair_corridor_half_w is not None) else zero_val,
         "stair_ascent": weights.get("stair_ascent", 0.0) * r_stair_ascent,
-        "stair_speed_match": r_stair_speed_match if curriculum_stairs_active else zero_val,
+        "stair_speed_match": r_stair_speed_match,
         "stage3_pivot_penalty": weights.get("stage3_pivot_penalty", -4.0) * r_stage3_pivot,
         "alive_bonus": weights.get("alive_bonus", 0.05) * r_alive,
         "standstill_penalty": weights.get("standstill_penalty", -0.5) * r_standstill,
@@ -1484,6 +1554,7 @@ def compute_rewards(
             "backward_vel_penalty": float(weighted_terms["backward_vel_penalty"]),
             "foot_contact": float(r_foot_contact),
             "foot_slip_penalty": float(r_foot_slip),
+            "foot_flatness_penalty": float(r_foot_flatness),
             "double_support_penalty": float(weighted_terms["double_support_penalty"]),
             "obstacle_avoidance": float(r_obstacle),
             "corridor_clearance": float(r_corridor_clearance),
@@ -1535,6 +1606,7 @@ def compute_rewards(
         "backward_vel_penalty": weighted_terms_batch["backward_vel_penalty"],
         "foot_contact": r_foot_contact.astype(np.float32),
         "foot_slip_penalty": r_foot_slip.astype(np.float32),
+        "foot_flatness_penalty": r_foot_flatness.astype(np.float32),
         "double_support_penalty": weighted_terms_batch["double_support_penalty"],
         "obstacle_avoidance": r_obstacle.astype(np.float32),
         "corridor_clearance": r_corridor_clearance.astype(np.float32),

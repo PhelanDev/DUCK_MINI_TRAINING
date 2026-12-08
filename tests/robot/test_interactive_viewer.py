@@ -21,6 +21,136 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 
+@pytest.mark.parametrize("stage,use_nav,stage3", [(3, True, True), (0, True, False), (3, False, False)])
+def test_stage3_viewer_nav_geometry_and_config_contract(stage, use_nav, stage3):
+    import mujoco
+    from sim.env.terrain_curriculum import apply_stage
+    from tools.robot.interactive_viewer import _init_viewer_nav_context
+
+    model = mujoco.MjModel.from_xml_path(os.path.join(PROJECT_ROOT, "src/robot/cyberduck_v2.xml"))
+    apply_stage(model, stage)
+    ctx = _init_viewer_nav_context(model, object(), use_nav, control_dt=0.04)
+    active_stairs = [
+        gid for gid in range(model.ngeom)
+        if (("stair" in (name := mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, gid) or ""))
+            or "platform" in name or name == "floor_exit")
+        and model.geom_pos[gid, 2] + model.geom_size[gid, 2] > 0.0
+    ]
+    assert ctx["stage3_active"] is stage3
+    assert ctx["planner"].cfg.safe_dist == (0.45 if stage3 else 0.75)
+    assert ctx["planner"].cfg.max_vx == 0.25 and ctx["planner"].cfg.max_wz == 0.55
+    if stage3:
+        assert ctx["planner"].cfg.robot_radius == 0.14
+        assert ctx["stair_min_x"] == min(model.geom_pos[g, 0] - model.geom_size[g, 0] for g in active_stairs)
+        assert ctx["stair_half_w"] == min(model.geom_size[g, 1] for g in active_stairs)
+    assert ctx["control_dt"] == 0.04
+    np.testing.assert_array_equal(ctx["last_stage3_cmd"], np.zeros(3, dtype=np.float32))
+    assert ctx["last_stage3_cmd"].dtype == np.float32
+
+
+@pytest.mark.parametrize("pos,goal,dt", [((1.5, 0.44), (4.5, 0.0), 0.02),
+                                        ((1.5, -0.25), (1.6, 0.0), 0.04),
+                                        ((4.6, 0.0), (4.5, 0.0), 0.01)])
+def test_stage3_viewer_nav_lookahead_lane_slew_and_runner_parity(monkeypatch, pos, goal, dt):
+    import math
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from sim.behaviors.nav_planner import apply_stage3_lane_command, curriculum_lookahead, slew_limit_stage3_command
+    from sim.env.run_parallel_sim import ParallelSimRunner
+    from tools.robot import interactive_viewer as viewer
+
+    yaw = 0.4
+    data = SimpleNamespace(qpos=np.array([*pos, 0.2, math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)]),
+                           sensordata=np.zeros(14))
+    yaw = float(viewer.quat_to_yaw(data.qpos[3:7]))
+    planner = Mock(cfg=SimpleNamespace(max_wz=0.55))
+    raw_cmd = np.array([0.25, 0.02, 0.30], dtype=np.float32)
+    planner.compute_command_from_quat.return_value = raw_cmd.copy()
+    scanner = Mock()
+    scanner.get_virtual_rays.return_value = np.full(5, 2.0, dtype=np.float32)
+    scanner.desired_head_angles.return_value = (0.3, 0.0)
+    ctx = dict(enabled=True, stage3_active=True, scanner=scanner, planner=planner,
+               nav_goal_xy=goal, stair_min_x=1.60, stair_half_w=0.45,
+               last_stage3_cmd=np.zeros(3, dtype=np.float32), control_dt=dt)
+    monkeypatch.setattr(viewer, "_read_viewer_tof", lambda *args: 2.0)
+    pos_xy = np.asarray(pos, dtype=np.float32)
+    lane = apply_stage3_lane_command(raw_cmd, pos_xy, yaw, 1.60, 0.45, 0.55)
+    runner = ParallelSimRunner.__new__(ParallelSimRunner)
+    runner.stair_min_x, runner.stair_half_w, runner.nav_planner = 1.60, 0.45, planner
+    np.testing.assert_array_equal(runner._stage3_lane_command(raw_cmd, pos_xy, yaw), lane)
+    expected_goal = np.array([min(goal[0], float(pos_xy[0]) + curriculum_lookahead(pos_xy[1])), goal[1]], dtype=np.float32) if goal[0] > pos_xy[0] else np.asarray(goal, dtype=np.float32)
+    last = np.zeros(3, dtype=np.float32)
+    for step in range(2):
+        cmd, head, tof = viewer._step_viewer_nav(None, data, ctx, step * dt, (0.2, 0, 0))
+        kwargs = planner.compute_command_from_quat.call_args.kwargs
+        assert kwargs["continuous_steering"] is True
+        np.testing.assert_array_equal(kwargs["goal_xy"], expected_goal)
+        expected = slew_limit_stage3_command(lane, last, dt)
+        np.testing.assert_allclose(cmd, expected, rtol=0, atol=1e-7)
+        np.testing.assert_array_equal(ctx["last_stage3_cmd"], expected)
+        assert abs(cmd[0] - last[0]) <= 1.49 * dt + 1e-7
+        assert abs(cmd[2] - last[2]) <= 5.95 * dt + 1e-7
+        assert head == (0.3, 0.0) and tof == 2.0
+        last = expected.copy()
+    np.testing.assert_array_equal(raw_cmd, [np.float32(0.25), np.float32(0.02), np.float32(0.30)])
+
+
+def test_reset_viewer_nav_state_clears_scanner_and_command_in_place():
+    from unittest.mock import Mock
+    from tools.robot.interactive_viewer import _reset_viewer_nav_state
+
+    scanner = Mock()
+    last = np.ones(3, dtype=np.float32)
+    ctx = {"scanner": scanner, "last_stage3_cmd": last}
+    _reset_viewer_nav_state(ctx)
+    scanner.reset.assert_called_once_with()
+    assert ctx["last_stage3_cmd"] is last
+    np.testing.assert_array_equal(last, 0.0)
+    _reset_viewer_nav_state({})
+    _reset_viewer_nav_state({"scanner": None})
+
+
+@pytest.mark.parametrize("pos,yaw", [((0.5, 0.2), 0.1), ((1.5, 0.44), 0.6),
+                                    ((1.7, -0.46), -0.6), ((2.0, 0.0), -0.8)])
+def test_stage3_lane_command_matches_original_math(pos, yaw):
+    import math
+    from sim.behaviors.nav_planner import apply_stage3_lane_command
+
+    command = np.array([0.25, 0.02, 0.30], dtype=np.float32)
+    x, y = map(float, np.asarray(pos, dtype=np.float32))
+    stair_min_x, half_w, max_wz = 1.60, 0.45, 0.55
+    lane_t = float(np.clip((x - (stair_min_x - 0.80)) / 0.90, 0, 1))
+    lane_weight = lane_t * lane_t * (3.0 - 2.0 * lane_t)
+    target_yaw = math.atan2(-y, max(0.35, stair_min_x + 0.20 - x))
+    error = math.atan2(math.sin(target_yaw - yaw), math.cos(target_yaw - yaw))
+    edge_t = float(np.clip((abs(y) - (half_w - 0.06)) / 0.06, 0, 1))
+    edge_weight = edge_t * edge_t * (3.0 - 2.0 * edge_t)
+    outward = max(0.0, math.copysign(1.0, y) * math.sin(yaw)) if y else 0.0
+    expected = command.copy()
+    expected[2] = np.clip(float(command[2]) + lane_weight * error, -max_wz, max_wz)
+    expected[0] *= 1.0 - edge_weight * outward
+    actual = apply_stage3_lane_command(command, np.asarray(pos), yaw, stair_min_x, half_w, max_wz)
+    np.testing.assert_array_equal(actual, expected)
+    assert actual.dtype == np.float32 and actual is not command
+
+
+@pytest.mark.parametrize("dt", [0.01, 0.02, 0.04])
+def test_stage3_slew_limits_both_signs_without_limiting_lateral_command(dt):
+    from sim.behaviors.nav_planner import STAGE3_CMD_MAX_RATE, slew_limit_stage3_command
+
+    np.testing.assert_array_equal(STAGE3_CMD_MAX_RATE, np.array([1.49, np.inf, 5.95], dtype=np.float32))
+    last = np.array([0.10, -0.01, 0.20], dtype=np.float64)
+    command = np.array([-0.25, 10.0, 0.55], dtype=np.float64)
+    expected = np.asarray(last, dtype=np.float32) + np.array([
+        -np.float32(1.49) * np.float32(dt), np.float32(10.01),
+        np.float32(5.95) * np.float32(dt),
+    ], dtype=np.float32)
+    actual = slew_limit_stage3_command(command, last, dt)
+    np.testing.assert_array_equal(actual, expected)
+    assert actual.dtype == np.float32
+    np.testing.assert_array_equal(last, [0.10, -0.01, 0.20])
+
+
 def test_viewer_and_docs_exist():
     """Step 1 baseline test as specified in task-6-brief.md."""
     assert os.path.exists(os.path.join(PROJECT_ROOT, "src", "tools", "robot", "interactive_viewer.py"))
@@ -644,3 +774,26 @@ def test_maybe_hot_reload_policy_reloads_when_mtime_increases(monkeypatch, tmp_p
     assert pol5 is dummy_policy_new
     assert mtime5 == new_mtime
     assert last_check5 == t0 + 6.0
+
+
+def test_viewer_setup_refreshes_bvh_and_rate_limits_head_scan(monkeypatch):
+    import mujoco
+    from sim.env.env_config import _DEFAULT_CFG
+    from tools.robot import interactive_viewer as iv
+
+    model, data, target_pose = iv._setup_viewer_scene("src/robot/cyberduck_v2.xml", 0.002, stage=3, stairs=False, pose="stand")
+    ref_bvh = model.bvh_aabb.copy()
+    mujoco.mj_setConst(model, data)
+    np.testing.assert_allclose(model.bvh_aabb, ref_bvh, rtol=0.0, atol=1e-7)
+
+    monkeypatch.setattr(iv, "extract_viewer_observation", lambda *a, **k: np.zeros(37, dtype=np.float32))
+    monkeypatch.setattr(iv, "policy_step", lambda *a, **k: np.zeros(8, dtype=np.float32))
+    last_targets = target_pose.copy()
+    targets, new_last, _ = iv._step_viewer_policy_control(
+        object(), model, data, (0.2, 0.0, 0.0),
+        np.zeros(8, dtype=np.float32), last_targets, 0, 0.02, head_scan=(1.0, 0.5),
+    )
+    max_delta = _DEFAULT_CFG.MAX_VELOCITY * 0.02
+    assert targets[0] == pytest.approx(max_delta, abs=1e-6)
+    assert targets[1] == pytest.approx(max_delta, abs=1e-6)
+    np.testing.assert_array_equal(targets, new_last)

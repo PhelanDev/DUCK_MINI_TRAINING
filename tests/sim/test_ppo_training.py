@@ -1928,7 +1928,8 @@ def test_ppo_deterministic_evaluation_horizon_contract():
     assert protocol["version"] == 3
     assert protocol["max_steps"] == 500
     stage3_protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=3)
-    assert stage3_protocol["version"] == 5
+    assert stage3_protocol["version"] == 6
+    assert stage3_protocol["foot_flatness_penalty"] == -4.0
     assert stage3_protocol["stage3_selection"] == "success_then_reward_at_2.2m"
     assert stage3_protocol["max_steps"] == 900
     assert ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=2)["max_steps"] == 500
@@ -1998,6 +1999,7 @@ def test_stage3_v5_selection_prioritizes_success_then_cleared_reward(
 
 @pytest.mark.parametrize("old_version,old_steps,reason", [
     (3, 500, "extended_stage3_evaluation_horizon"), (4, 900, "upgraded_stage3_selection_protocol"),
+    (5, 900, "upgraded_stage3_selection_protocol"),
 ])
 @pytest.mark.parametrize("changed", [None, "obs_dim", "max_action_delay", "squash_actions", "commands",
                                     "seeds", "friction", "model_path", "terrain_mode", "mode", "control_dt"])
@@ -2007,6 +2009,7 @@ def test_stage3_protocol_migration_preserves_benchmark_identity(old_version, old
     protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=3)
     old_protocol = dict(protocol, version=old_version, max_steps=old_steps)
     old_protocol.pop("stage3_selection", None)
+    old_protocol.pop("foot_flatness_penalty", None)
     if changed is not None:
         old_protocol[changed] = "different"
     new_protocol = dict(protocol, randomize_pillars=True, pillar_density=0.8, pillar_jitter=0.04)
@@ -2017,7 +2020,8 @@ def test_stage3_protocol_migration_preserves_benchmark_identity(old_version, old
 
 
 @pytest.mark.parametrize("change", [{"randomize_pillars": False}, {"pillar_density": 0.9},
-                                    {"pillar_jitter": 0.03}, {"max_steps": 500}, {"version": 4}])
+                                    {"pillar_jitter": 0.03}, {"max_steps": 500}, {"version": 4},
+                                    {"version": 5}, {"foot_flatness_penalty": -2.0}])
 def test_stage3_v5_rejects_changed_pillar_benchmark_and_protocol_downgrades(change):
     import tools.train.train_ppo as ppo
 
@@ -2174,6 +2178,82 @@ def test_cli_forwards_checkpoint_and_pillar_intervals(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["train_ppo.py", "--snapshot-interval", "100", "--pillar-refresh-interval", "5"])
     ppo.main()
     assert captured[-1]["snapshot_interval"] == 100 and captured[-1]["pillar_refresh_interval"] == 5
+
+
+@pytest.mark.parametrize("prob", [-0.01, 1.01, float("nan"), float("inf")])
+def test_stage3_flat_retention_training_validates_before_writes(tmp_path, prob):
+    from tools.train.train_ppo import train_ppo
+
+    with pytest.raises(ValueError, match="stage3_flat_retention_prob"):
+        train_ppo(save_path=tmp_path / "invalid.pt", stage3_flat_retention_prob=prob)
+    assert not list(tmp_path.iterdir())
+
+
+def test_cli_forwards_and_validates_stage3_flat_retention_probability(monkeypatch):
+    import tools.train.train_ppo as ppo
+
+    captured = []
+    monkeypatch.setattr(ppo, "train_ppo", lambda **kwargs: captured.append(kwargs))
+    for args, expected in [([], 0.0), (["--stage3-flat-retention-prob", "0.35"], 0.35)]:
+        monkeypatch.setattr(sys, "argv", ["train_ppo.py", *args])
+        ppo.main()
+        assert captured[-1]["stage3_flat_retention_prob"] == expected
+    for invalid in ("-0.01", "1.01", "nan"):
+        monkeypatch.setattr(sys, "argv", ["train_ppo.py", "--stage3-flat-retention-prob", invalid])
+        with pytest.raises(SystemExit) as exc:
+            ppo.main()
+        assert exc.value.code == 2
+    assert len(captured) == 2
+
+
+def test_runner_mean_heel_rate_fallback_history_and_reset():
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(num_envs=3, num_threads=1, terrain_mode="curriculum")
+    try:
+        assert runner.get_mean_heel_rate() == 0.0
+        assert runner.completed_heel_rates.maxlen == 100
+        runner.ep_stance_heel_steps[:] = [1, 6, 0]
+        runner.ep_stance_samples[:] = [4, 8, 0]
+        assert runner.get_mean_heel_rate() == 0.5
+        runner.completed_heel_rates.extend([0.2, 0.4])
+        assert runner.get_mean_heel_rate() == pytest.approx(0.3)
+        runner.reset_env(0)
+        np.testing.assert_array_equal(runner.ep_stance_heel_steps, [0, 6, 0])
+        np.testing.assert_array_equal(runner.ep_stance_samples, [0, 8, 0])
+        runner.set_stage(1)
+        assert not runner.completed_heel_rates
+        np.testing.assert_array_equal(runner.ep_stance_heel_steps, 0)
+        np.testing.assert_array_equal(runner.ep_stance_samples, 0)
+    finally:
+        runner.close()
+
+
+def test_training_heel_metric_log_and_retention_eval_isolation(monkeypatch, tmp_path, capsys):
+    import re
+    import tools.train.train_ppo as ppo
+
+    created = []
+    original_runner = ppo.ParallelSimRunner
+
+    class RunnerSpy(original_runner):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self.stage3_flat_retention_prob)
+
+        def get_mean_heel_rate(self):
+            return 0.375
+
+    monkeypatch.setattr(ppo, "ParallelSimRunner", RunnerSpy)
+    monkeypatch.setattr(ppo, "evaluate_deterministic_rollout", lambda **kwargs: (0.3, 1.0))
+    result = ppo.train_ppo(num_envs=1, rollout_steps=2, mini_batch_size=2, max_iterations=1,
+                           num_epochs=1, start_stage=3, terrain_mode="curriculum", device="cpu",
+                           stage3_flat_retention_prob=0.35, save_path=tmp_path / "heel_ppo.pt")
+    assert created == [0.35, 0.0]
+    assert result["metrics"]["mean_heel_rate"] == 0.375
+    output = capsys.readouterr().out
+    assert re.search(r"\| Clr: \d+\.\dmm \| Heel: 38% \|", output)
+    assert re.search(r"\| Succ: \d+% \| Fail\(z/t/y/e/c\): \d+/\d+/\d+/\d+/\d+", output)
 
 
 def test_stage3_train_and_eval_runners_use_mixed_spawns_and_900_step_horizon(monkeypatch, tmp_path):

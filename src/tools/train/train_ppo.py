@@ -411,7 +411,7 @@ def deterministic_eval_protocol(
     path = Path(model_path).resolve()
     stage3 = terrain_mode == "curriculum" and int(stage) == 3
     protocol = {
-        "version": 5 if stage3 else 3,
+        "version": 6 if stage3 else 3,
         "commands": [0.18, 0.22, 0.25], "seeds": [0, 1, 2],
         "friction": 1.2, "max_steps": deterministic_eval_horizon(stage, terrain_mode),
         "control_dt": 0.02,
@@ -422,6 +422,7 @@ def deterministic_eval_protocol(
     }
     if stage3:
         protocol["stage3_selection"] = "success_then_reward_at_2.2m"
+        protocol["foot_flatness_penalty"] = float(_DEFAULT_CFG.REWARD_WEIGHTS["foot_flatness_penalty"])
         if randomize_pillars:
             protocol.update(randomize_pillars=True, pillar_density=float(pillar_density),
                             pillar_jitter=float(pillar_jitter))
@@ -449,14 +450,15 @@ def select_deterministic_candidate(candidate, previous):
         return True, "qualified_higher_stage"
     if previous["protocol"] != candidate["protocol"]:
         old_protocol, new_protocol = previous["protocol"], candidate["protocol"]
-        migration_fields = {"version", "max_steps", "stage3_selection",
+        migration_fields = {"version", "max_steps", "stage3_selection", "foot_flatness_penalty",
                             "randomize_pillars", "pillar_density", "pillar_jitter"}
         old_comparable = {k: v for k, v in old_protocol.items() if k not in migration_fields}
         new_comparable = {k: v for k, v in new_protocol.items() if k not in migration_fields}
         if not (
             candidate["stage"] == 3
             and new_protocol.get("terrain_mode") == "curriculum"
-            and old_protocol.get("version", 0) < 5 <= new_protocol.get("version", 0)
+            and (old_protocol.get("version", 0) < 5 <= new_protocol.get("version", 0)
+                 or old_protocol.get("version", 0) < 6 <= new_protocol.get("version", 0))
             and new_protocol.get("max_steps") == 900
             and old_protocol.get("max_steps") in (500, 900)
             and old_comparable == new_comparable
@@ -542,6 +544,9 @@ def evaluate_deterministic_rollout(
                 runner.pillar_jitter_xy = float(pillar_jitter)
                 if not runner.randomize_pillars_enabled:
                     apply_stage(runner.model, stage)
+                    if hasattr(runner, "_dynamics_data"):
+                        import mujoco
+                        mujoco.mj_setConst(runner.model, runner._dynamics_data)
             obs_raw = runner.reset()
             nav_active = callable(getattr(runner, "_nav_active", None)) and bool(runner._nav_active())
             guided_curriculum = (not stand_still) and (not nav_active) and (getattr(runner, "terrain_mode", "") == "curriculum") and hasattr(runner, "ep_guided_straight")
@@ -597,6 +602,9 @@ def evaluate_deterministic_rollout(
             for name, value in prior_pillar_settings.items():
                 setattr(runner, name, value)
             apply_stage(runner.model, stage)
+            if hasattr(runner, "_dynamics_data"):
+                import mujoco
+                mujoco.mj_setConst(runner.model, runner._dynamics_data)
         if owns_runner:
             runner.close()
 
@@ -724,9 +732,12 @@ def train_ppo(
     reset_optimizer_on_resume: bool = False,
     snapshot_interval: int = 0,
     pillar_refresh_interval: int = 20,
+    stage3_flat_retention_prob: float = 0.0,
 ) -> Dict[str, Any]:
     """Execute PPO training pipeline using ParallelSimRunner."""
     model_path = resolve_v2_model_path(model_path)
+    if not 0.0 <= float(stage3_flat_retention_prob) <= 1.0:
+        raise ValueError("stage3_flat_retention_prob must be in [0.0, 1.0]")
     if int(snapshot_interval) < 0:
         raise ValueError("snapshot_interval must be >= 0")
     if int(pillar_refresh_interval) < 1:
@@ -835,6 +846,7 @@ def train_ppo(
         terrain_mode=terrain_mode,
         max_episode_steps=(900 if terrain_mode == "curriculum" else 500),
         stage3_mixed_spawn=stage3_mixed_spawn,
+        stage3_flat_retention_prob=stage3_flat_retention_prob,
         stand_still=stand_first,
         friction_range=(friction_min, friction_max),
         randomize_pillars=randomize_pillars,
@@ -1465,6 +1477,7 @@ def train_ppo(
             mean_dist_x = runner.get_mean_distance_x()
             mean_dist_y = runner.get_mean_distance_y() if hasattr(runner, "get_mean_distance_y") else 0.0
             mean_swing_clr = runner.get_mean_swing_clearance() if hasattr(runner, "get_mean_swing_clearance") else 0.0
+            mean_heel_rate = runner.get_mean_heel_rate() if hasattr(runner, "get_mean_heel_rate") else 0.0
             stage_req_dist = STAGE_MIN_DISTANCE_X.get(current_stage, STAGE_MIN_DISTANCE_X[max(STAGE_MIN_DISTANCE_X)])
             cohort_success_rate = runner.get_success_rate(stage_req_dist)
             rew_lin_vel_ratio = float(np.mean(step_lin_vels)) if step_lin_vels else 0.0
@@ -1474,6 +1487,7 @@ def train_ppo(
             metrics["mean_distance_x"] = float(mean_dist_x)
             metrics["mean_distance_y"] = float(mean_dist_y)
             metrics["mean_swing_clearance"] = float(mean_swing_clr)
+            metrics["mean_heel_rate"] = float(mean_heel_rate)
             metrics["success_rate"] = float(cohort_success_rate)
             metrics["stage"] = current_stage
             metrics["hold_count"] = hold_count
@@ -1514,6 +1528,7 @@ def train_ppo(
                         max_action_delay_steps=int(max_action_delay),
                         nav_goal_xy=(4.5, 0.0),
                         stage3_mixed_spawn=False,
+                        stage3_flat_retention_prob=0.0,
                     )
                 eval_runner.max_episode_steps = deterministic_eval_horizon(rollout_stage, terrain_mode)
                 eval_parameters = inspect.signature(evaluate_deterministic_rollout).parameters
@@ -1630,7 +1645,7 @@ def train_ppo(
                 if metrics.get("det_success_rate") is not None:
                     det_suffix += f" | DetSucc: {metrics['det_success_rate'] * 100:.0f}%"
                 print(f"[Iteration {iteration:04d}/{total_target_iters}] Stage: {current_stage} ({hold_count}/{hold_iters}) | "
-                      f"EpLen: {mean_ep_len:.1f} | DistX: {mean_dist_x:.2f}m | Clr: {mean_swing_clr * 1000.0:.1f}mm | "
+                      f"EpLen: {mean_ep_len:.1f} | DistX: {mean_dist_x:.2f}m | Clr: {mean_swing_clr * 1000.0:.1f}mm | Heel: {mean_heel_rate * 100:.0f}% | "
                       f"Reward: {metrics['mean_reward']:+.3f} | KL: {metrics['approx_kl']:.4f}"
                       f"{det_suffix} | Succ: {cohort_success_rate * 100:.0f}% | Fail(z/t/y/e/c): "
                       f"{terminal_reason_counts.get('z', 0)}/{terminal_reason_counts.get('tilt', 0)}/"
@@ -1744,8 +1759,12 @@ def main():
         "--stage3-mixed-spawn", action=argparse.BooleanOptionalAction, default=True,
         help="Mix full-course, stair-approach, and pre-stair Stage 3 training starts",
     )
+    parser.add_argument("--stage3-flat-retention-prob", type=float, default=0.0,
+                        help="Fraction of Stage 3 episodes retaining flat standing and walking (default: 0.0)")
 
     args = parser.parse_args()
+    if not 0.0 <= args.stage3_flat_retention_prob <= 1.0:
+        parser.error("--stage3-flat-retention-prob must be in [0.0, 1.0]")
 
     max_iters = args.max_iterations
     if max_iters is None:
@@ -1802,6 +1821,7 @@ def main():
         imu_mount_max_rad=args.imu_mount_max_rad,
         delay_joint_vel_obs=args.delay_joint_vel_obs,
         stage3_mixed_spawn=args.stage3_mixed_spawn,
+        stage3_flat_retention_prob=args.stage3_flat_retention_prob,
         min_resume_std=args.min_resume_std,
         reset_optimizer_on_resume=args.reset_optimizer_on_resume,
     )

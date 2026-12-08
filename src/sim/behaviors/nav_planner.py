@@ -11,6 +11,7 @@ from sim.env.env_config import quat_to_yaw
 RAY_ANGLES = np.array(
     [-np.pi / 6, -np.pi / 12, 0.0, np.pi / 12, np.pi / 6], dtype=np.float32
 )
+STAGE3_CMD_MAX_RATE = np.array([1.49, np.inf, 5.95], dtype=np.float32)
 
 
 def wrap_to_pi(angle: float) -> float:
@@ -27,6 +28,37 @@ def smoothstep(start: float, end: float, value: float) -> float:
 def curriculum_lookahead(lateral_offset: float) -> float:
     """Smoothly shorten Stage 3 lookahead as the robot moves off center."""
     return 0.85 - 0.30 * smoothstep(0.12, 0.32, abs(float(lateral_offset)))
+
+
+def apply_stage3_lane_command(
+    command: np.ndarray, pos_xy: np.ndarray, yaw: float,
+    stair_min_x: float, stair_half_w: float, max_wz: float,
+) -> np.ndarray:
+    """Blend obstacle steering with a smooth center-lane and stair-entry target."""
+    x, y = map(float, np.asarray(pos_xy, dtype=np.float32)[:2])
+    cmd = np.asarray(command, dtype=np.float32).copy()
+    lane_weight = smoothstep(stair_min_x - 0.80, stair_min_x + 0.10, x)
+    dx_entry = max(0.35, stair_min_x + 0.20 - x)
+    target_yaw = math.atan2(-y, dx_entry)
+    yaw_error = math.atan2(math.sin(target_yaw - yaw), math.cos(target_yaw - yaw))
+    cmd[2] = np.clip(float(cmd[2]) + lane_weight * yaw_error, -max_wz, max_wz)
+
+    edge_ramp = smoothstep(stair_half_w - 0.06, stair_half_w, abs(y))
+    outward_heading = max(0.0, math.copysign(1.0, y) * math.sin(yaw)) if y else 0.0
+    cmd[0] *= 1.0 - edge_ramp * outward_heading
+    return cmd
+
+
+def slew_limit_stage3_command(
+    command: np.ndarray, last_command: np.ndarray, control_dt: float,
+) -> np.ndarray:
+    """Limit Stage 3 forward and yaw command rates at the control timestep."""
+    max_delta = STAGE3_CMD_MAX_RATE * float(control_dt)
+    delta = np.clip(
+        np.asarray(command, dtype=np.float32) - np.asarray(last_command, dtype=np.float32),
+        -max_delta, max_delta,
+    )
+    return (np.asarray(last_command, dtype=np.float32) + delta).astype(np.float32)
 
 
 @dataclass

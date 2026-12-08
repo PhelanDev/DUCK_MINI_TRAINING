@@ -86,7 +86,10 @@ except Exception:
 
 try:
     from sim.behaviors.active_head_scanner import ActiveHeadScanner
-    from sim.behaviors.nav_planner import LidarWaypointPlanner, NavPlannerConfig
+    from sim.behaviors.nav_planner import (
+        LidarWaypointPlanner, NavPlannerConfig, curriculum_lookahead,
+        apply_stage3_lane_command, slew_limit_stage3_command,
+    )
 except Exception:
     ActiveHeadScanner = None
     LidarWaypointPlanner = None
@@ -194,9 +197,10 @@ def _setup_viewer_scene(
     model.opt.timestep = dt
     if stairs and apply_stair_stage is not None:
         apply_stair_stage(model, stage)
-    elif apply_stage is not None:
+    else:
         apply_stage(model, stage)
     data = mujoco.MjData(model)
+    mujoco.mj_setConst(model, data)
     target_pose = np.array(POSE_PRESETS.get(pose, POSE_PRESETS["stand"]), dtype=np.float32)
     _reset_viewer_robot(model, data, target_pose, full_reset=True)
     return model, data, target_pose
@@ -788,6 +792,7 @@ def _step_viewer_policy_control(
     last_targets: np.ndarray,
     episode_step: int,
     control_dt: float,
+    head_scan: Optional[Tuple[float, float]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     schema = getattr(policy, "_observation_schema", None)
     obs = extract_viewer_observation(
@@ -802,6 +807,8 @@ def _step_viewer_policy_control(
     )
     actions = policy_step(policy, obs)
     scaled_targets = scale_actions(actions, _DEFAULT_CFG, nominal_centered=True)
+    if head_scan is not None:
+        scaled_targets[0], scaled_targets[1] = head_scan
     max_vel = _DEFAULT_CFG.MAX_VELOCITY if _DEFAULT_CFG else 6.0
     targets = clip_action_rates(scaled_targets, last_targets, dt=control_dt, max_velocity=max_vel)
     return targets, targets, actions
@@ -812,6 +819,7 @@ def _init_viewer_nav_context(
     policy: Any,
     use_nav: Optional[bool],
     nav_goal_xy: Tuple[float, float] = (4.5, 0.0),
+    control_dt: float = 0.02,
 ) -> Dict[str, Any]:
     """Build active brow-ToF scanner & planner context for viewer navigation."""
     tof_site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "site_head_tof")
@@ -819,26 +827,49 @@ def _init_viewer_nav_context(
     tof_sensor_adr = int(model.sensor_adr[tof_sensor_id]) if tof_sensor_id != -1 else -1
 
     has_active_pillars = False
+    stair_gids = []
     for gid in range(model.ngeom):
         gname = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, gid) or ""
         if gname.startswith("pillar_") and float(model.geom_pos[gid, 2]) > 0.0:
             has_active_pillars = True
-            break
+        if ("stair" in gname or "platform" in gname or gname == "floor_exit") and float(model.geom_pos[gid, 2] + model.geom_size[gid, 2]) > 0.0:
+            stair_gids.append(gid)
+
+    has_active_stairs = bool(stair_gids)
+    stair_min_x = float(min(model.geom_pos[g, 0] - model.geom_size[g, 0] for g in stair_gids)) if stair_gids else 0.08
+    stair_half_w = float(min(model.geom_size[g, 1] for g in stair_gids)) if stair_gids else 0.45
 
     enabled = bool(use_nav) if use_nav is not None else bool(policy is not None and has_active_pillars)
     can_scan = enabled and (ActiveHeadScanner is not None) and (LidarWaypointPlanner is not None) and (tof_sensor_adr >= 0)
+    stage3_active = bool(can_scan and has_active_pillars and has_active_stairs)
     return {
         "enabled": can_scan,
         "scanner": ActiveHeadScanner(max_range_m=2.0) if ActiveHeadScanner is not None else None,
         "planner": (
-            LidarWaypointPlanner(NavPlannerConfig(safe_dist=0.75, max_vx=0.25, max_wz=0.55))
+            LidarWaypointPlanner(
+                NavPlannerConfig(safe_dist=0.45, max_vx=0.25, max_wz=0.55, robot_radius=0.14)
+                if stage3_active else NavPlannerConfig(safe_dist=0.75, max_vx=0.25, max_wz=0.55)
+            )
             if (LidarWaypointPlanner is not None and NavPlannerConfig is not None)
             else None
         ),
         "tof_site_id": tof_site_id,
         "tof_sensor_adr": tof_sensor_adr,
         "nav_goal_xy": tuple(nav_goal_xy),
+        "stage3_active": stage3_active,
+        "stair_min_x": stair_min_x,
+        "stair_half_w": stair_half_w,
+        "last_stage3_cmd": np.zeros(3, dtype=np.float32),
+        "control_dt": float(control_dt),
     }
+
+
+def _reset_viewer_nav_state(nav_ctx: Dict[str, Any]) -> None:
+    """Clear navigation scan memory and Stage 3 command history on reset."""
+    if nav_ctx.get("scanner") is not None:
+        nav_ctx["scanner"].reset()
+    if "last_stage3_cmd" in nav_ctx:
+        nav_ctx["last_stage3_cmd"][:] = 0.0
 
 
 def _read_viewer_tof(model: Any, data: Any, nav_ctx: Dict[str, Any]) -> float:
@@ -874,12 +905,33 @@ def _step_viewer_nav(
     yaw = float(quat_to_yaw(data.qpos[3:7]))
     nav_ctx["scanner"].update(head_yaw, head_pitch, tof_m, sim_time_s, pos_xy=pos_xy, yaw=yaw)
     rays = nav_ctx["scanner"].get_virtual_rays(sim_time_s, pos_xy=pos_xy, yaw=yaw)
-    nav_cmd = nav_ctx["planner"].compute_command_from_quat(
-        pos_xy=np.asarray(data.qpos[:2], dtype=np.float32),
-        quat_wxyz=np.asarray(data.qpos[3:7], dtype=np.float32),
-        goal_xy=np.asarray(nav_ctx["nav_goal_xy"], dtype=np.float32),
-        lidar_ranges=rays,
-    )
+    if nav_ctx.get("stage3_active", False):
+        lookahead = curriculum_lookahead(float(pos_xy[1]))
+        goal_arr = np.asarray(nav_ctx["nav_goal_xy"], dtype=np.float32)[:2]
+        eff_goal = (
+            np.array([min(float(goal_arr[0]), float(pos_xy[0]) + lookahead), float(goal_arr[1])], dtype=np.float32)
+            if float(goal_arr[0]) > float(pos_xy[0]) else goal_arr
+        )
+        nav_cmd = nav_ctx["planner"].compute_command_from_quat(
+            pos_xy=pos_xy,
+            quat_wxyz=np.asarray(data.qpos[3:7], dtype=np.float32),
+            goal_xy=eff_goal,
+            lidar_ranges=rays,
+            continuous_steering=True,
+        )
+        nav_cmd = apply_stage3_lane_command(
+            nav_cmd, pos_xy, yaw, nav_ctx["stair_min_x"], nav_ctx["stair_half_w"],
+            nav_ctx["planner"].cfg.max_wz,
+        )
+        nav_cmd = slew_limit_stage3_command(nav_cmd, nav_ctx["last_stage3_cmd"], nav_ctx.get("control_dt", 0.02))
+        nav_ctx["last_stage3_cmd"][:] = nav_cmd
+    else:
+        nav_cmd = nav_ctx["planner"].compute_command_from_quat(
+            pos_xy=np.asarray(data.qpos[:2], dtype=np.float32),
+            quat_wxyz=np.asarray(data.qpos[3:7], dtype=np.float32),
+            goal_xy=np.asarray(nav_ctx["nav_goal_xy"], dtype=np.float32),
+            lidar_ranges=rays,
+        )
     head_scan = nav_ctx["scanner"].desired_head_angles("SCAN_NAV", sim_time_s)
     return (float(nav_cmd[0]), float(nav_cmd[1]), float(nav_cmd[2])), head_scan, tof_m
 
@@ -958,7 +1010,7 @@ def run_simulation_headless(
     last_actions = np.zeros(8, dtype=np.float32)
     last_targets = np.array(data.qpos[7:15], dtype=np.float32)
     targets = target_pose
-    nav_ctx = _init_viewer_nav_context(model, policy, use_nav)
+    nav_ctx = _init_viewer_nav_context(model, policy, use_nav, control_dt=control_dt)
     eff_cmd_vel = tuple(float(x) for x in cmd_vel)
 
     # Setup visual servoing if requested
@@ -976,11 +1028,16 @@ def run_simulation_headless(
             if step_idx % decimation == 0:
                 eff_cmd_vel, head_scan, _ = _step_viewer_nav(model, data, nav_ctx, sim_time, cmd_vel)
                 targets, last_targets, last_actions = _step_viewer_policy_control(
-                    policy, model, data, eff_cmd_vel, last_actions, last_targets, policy_episode_step, control_dt
+                    policy,
+                    model,
+                    data,
+                    eff_cmd_vel,
+                    last_actions,
+                    last_targets,
+                    policy_episode_step,
+                    control_dt,
+                    head_scan=head_scan,
                 )
-                if head_scan is not None:
-                    targets[0], targets[1] = head_scan
-                    last_targets[0], last_targets[1] = head_scan
                 policy_episode_step += 1
         elif gait_demo:
             targets = compute_gait_targets(sim_time, pattern=gait)
@@ -1007,8 +1064,7 @@ def run_simulation_headless(
                 policy_episode_step = 0
                 last_actions = np.zeros(8, dtype=np.float32)
                 last_targets = np.array(target_pose, dtype=np.float32)
-                if nav_ctx["scanner"] is not None:
-                    nav_ctx["scanner"].reset()
+                _reset_viewer_nav_state(nav_ctx)
 
     state = get_robot_state(model, data)
     return {
@@ -1117,7 +1173,9 @@ def run_interactive_viewer(
             viewer.opt.sitegroup[2] = 1
             viewer.opt.sitegroup[4] = 0
             viewer.opt.flags[mujoco.mjtVisFlag.mjVIS_TRANSPARENT] = 0
-            nav_ctx = _init_viewer_nav_context(model, policy, use_nav)
+            policy_schema = getattr(policy, "_observation_schema", None) if policy is not None else None
+            control_dt = float(policy_schema["control_dt"]) if policy_schema is not None else 0.02
+            nav_ctx = _init_viewer_nav_context(model, policy, use_nav, control_dt=control_dt)
             last_tof_m = _read_viewer_tof(model, data, nav_ctx)
             _render_tof_laser(viewer, data, nav_ctx, last_tof_m)
             viewer.sync()
@@ -1134,8 +1192,6 @@ def run_interactive_viewer(
                     last_reload_check = time.time()
                 except Exception:
                     pass
-            policy_schema = getattr(policy, "_observation_schema", None) if policy is not None else None
-            control_dt = float(policy_schema["control_dt"]) if policy_schema is not None else 0.02
             decimation = max(1, int(round(control_dt / dt)))
             policy_episode_step = 0
             last_actions = np.zeros(8, dtype=np.float32)
@@ -1162,11 +1218,16 @@ def run_interactive_viewer(
                         )
                         eff_cmd_vel, head_scan, last_tof_m = _step_viewer_nav(model, data, nav_ctx, sim_time, cmd_vel)
                         targets, last_targets, last_actions = _step_viewer_policy_control(
-                            policy, model, data, eff_cmd_vel, last_actions, last_targets, policy_episode_step, control_dt
+                            policy,
+                            model,
+                            data,
+                            eff_cmd_vel,
+                            last_actions,
+                            last_targets,
+                            policy_episode_step,
+                            control_dt,
+                            head_scan=head_scan,
                         )
-                        if head_scan is not None:
-                            targets[0], targets[1] = head_scan
-                            last_targets[0], last_targets[1] = head_scan
                         policy_episode_step += 1
                 elif gait_demo:
                     targets = compute_gait_targets(elapsed, pattern=gait)
@@ -1189,8 +1250,7 @@ def run_interactive_viewer(
                         policy_episode_step = 0
                         last_actions = np.zeros(8, dtype=np.float32)
                         last_targets = np.array(target_qpos, dtype=np.float32)
-                        if nav_ctx["scanner"] is not None:
-                            nav_ctx["scanner"].reset()
+                        _reset_viewer_nav_state(nav_ctx)
                 if step_count % 10 == 0:
                     last_tof_m = _read_viewer_tof(model, data, nav_ctx)
                     _render_tof_laser(viewer, data, nav_ctx, last_tof_m)
@@ -1329,7 +1389,9 @@ def run_opencv_viewer(
     scene_opt.geomgroup[3] = 1
     scene_opt.sitegroup[2] = 1
     renderer = mujoco.Renderer(model, 480, 640)
-    nav_ctx = _init_viewer_nav_context(model, policy, use_nav)
+    policy_schema = getattr(policy, "_observation_schema", None) if policy is not None else None
+    control_dt = float(policy_schema["control_dt"]) if policy_schema is not None else 0.02
+    nav_ctx = _init_viewer_nav_context(model, policy, use_nav, control_dt=control_dt)
 
     policy_mtime = 0.0
     last_reload_check = 0.0
@@ -1339,8 +1401,6 @@ def run_opencv_viewer(
             last_reload_check = time.time()
         except Exception:
             pass
-    policy_schema = getattr(policy, "_observation_schema", None) if policy is not None else None
-    control_dt = float(policy_schema["control_dt"]) if policy_schema is not None else 0.02
     decimation = max(1, int(round(control_dt / dt)))
     policy_episode_step = 0
     last_actions = np.zeros(8, dtype=np.float32)
@@ -1408,11 +1468,16 @@ def run_opencv_viewer(
                         if step_count % decimation == 0:
                             eff_cmd_vel, head_scan, _ = _step_viewer_nav(model, data, nav_ctx, sim_time, cmd_vel)
                             targets, last_targets, last_actions = _step_viewer_policy_control(
-                                policy, model, data, eff_cmd_vel, last_actions, last_targets, policy_episode_step, control_dt
+                                policy,
+                                model,
+                                data,
+                                eff_cmd_vel,
+                                last_actions,
+                                last_targets,
+                                policy_episode_step,
+                                control_dt,
+                                head_scan=head_scan,
                             )
-                            if head_scan is not None:
-                                targets[0], targets[1] = head_scan
-                                last_targets[0], last_targets[1] = head_scan
                             policy_episode_step += 1
                     elif gait_demo:
                         targets = compute_gait_targets(sim_time, pattern=current_gait)
@@ -1440,8 +1505,7 @@ def run_opencv_viewer(
                             policy_episode_step = 0
                             last_actions = np.zeros(8, dtype=np.float32)
                             last_targets = np.array(target_qpos, dtype=np.float32)
-                            if nav_ctx["scanner"] is not None:
-                                nav_ctx["scanner"].reset()
+                            _reset_viewer_nav_state(nav_ctx)
 
             renderer.update_scene(data, cam, scene_option=scene_opt)
             rgb_frame = renderer.render()
@@ -1514,6 +1578,7 @@ def run_opencv_viewer(
                 print("[ĐIỀU KHIỂN] Chọn tư thế [4]: NẰM (Lie).")
             elif key == ord("r"):
                 _reset_viewer_robot(model, data, target_qpos, full_reset=True)
+                _reset_viewer_nav_state(nav_ctx)
                 policy_episode_step = 0
                 last_actions = np.zeros(8, dtype=np.float32)
                 last_targets = np.array(target_qpos, dtype=np.float32)
