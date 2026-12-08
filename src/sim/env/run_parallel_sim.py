@@ -1996,11 +1996,11 @@ class ParallelSimRunner:
         weighted_terms["fall_penalty"] = fall_penalty_vec
 
         goal_hold_rew = np.where(
-            in_goal, float(self.cfg.REWARD_WEIGHTS.get("goal_hold_reward", 1.0))
+            in_goal, float(self.cfg.REWARD_WEIGHTS.get("goal_hold_reward", 14.0))
             * np.clip(-proj_grav[:, 2], 0.0, 1.0), 0.0,
         ).astype(np.float32)
-        goal_bonus = np.where(goal_completed, float(self.cfg.REWARD_WEIGHTS.get("goal_reached_bonus", 25.0)), 0.0).astype(np.float32)
-        miss_pen = np.where(missed_goal, float(self.cfg.REWARD_WEIGHTS.get("miss_goal_penalty", -10.0)), 0.0).astype(np.float32)
+        goal_bonus = np.where(goal_completed, float(self.cfg.REWARD_WEIGHTS.get("goal_reached_bonus", 100.0)), 0.0).astype(np.float32)
+        miss_pen = np.where(missed_goal, float(self.cfg.REWARD_WEIGHTS.get("miss_goal_penalty", -15.0)), 0.0).astype(np.float32)
         rewards = (rewards + goal_hold_rew + goal_bonus + miss_pen).astype(np.float32)
         weighted_terms["goal_hold_reward"] = goal_hold_rew
         weighted_terms["goal_reached_bonus"] = goal_bonus

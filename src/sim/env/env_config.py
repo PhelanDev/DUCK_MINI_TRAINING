@@ -180,7 +180,8 @@ class MicroDuck8DoFConfig:
     # Balanced reward weights
     REWARD_WEIGHTS: Dict[str, float] = field(
         default_factory=lambda: {
-            "tracking_lin_vel": 3.0,
+            # Keep commanded-speed progress worth more than a slower, prettier gait.
+            "tracking_lin_vel": 12.0,
             "tracking_ang_vel": 1.5,
             "upright": 1.5,
             "orientation_penalty": -2.0,
@@ -206,9 +207,10 @@ class MicroDuck8DoFConfig:
             "stair_ascent": 1.5,
             "alive_bonus": 0.05,
             "fall_penalty": -15.0,
-            "goal_hold_reward": 1.0,
-            "goal_reached_bonus": 25.0,
-            "miss_goal_penalty": -10.0,
+            # Replace the walking rewards disabled by the goal's stop command.
+            "goal_hold_reward": 14.0,
+            "goal_reached_bonus": 100.0,
+            "miss_goal_penalty": -15.0,
             "standstill_penalty": -0.5,
             "stage3_pivot_penalty": -4.0,
             "feet_air_time": 4.0,
@@ -1497,7 +1499,7 @@ def compute_rewards(
         r_action_over_limit = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
 
     raw_weighted_terms: Dict[str, Union[float, np.ndarray]] = {
-        "tracking_lin_vel": weights.get("tracking_lin_vel", 3.0) * r_track_lin_vel,
+        "tracking_lin_vel": weights.get("tracking_lin_vel", 12.0) * r_track_lin_vel,
         "upright": weights.get("upright", 1.5) * r_upright * upright_dwell_scale,
         "tracking_ang_vel": forward_gate * weights.get("tracking_ang_vel", 1.5) * r_track_ang_vel,
         "foot_contact": forward_gate * weights.get("foot_contact", 1.0) * r_foot_contact,

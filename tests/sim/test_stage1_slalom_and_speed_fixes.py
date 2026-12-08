@@ -167,12 +167,12 @@ def test_heading_penalty_relaxes_near_close_obstacle():
     )
 
 
-def test_speed_gradient_reward_gain_doubles():
-    """Verify that tracking_lin_vel weight doubles velocity gradient gain in total_reward.
+def test_speed_gradient_reward_gain_favors_commanded_pace():
+    """Verify that tracking_lin_vel strongly rewards command-speed walking.
 
     For commanded speed 0.21 m/s, moving at 0.21 m/s vs 0.11 m/s produces an unweighted
-    tracking_lin_vel delta of 2.0 * (0.21 - 0.11) = 0.20. With tracking_lin_vel weight 3.0,
-    the total_reward difference must equal exactly 3.0 * 2.0 * 0.10 = 0.60.
+    tracking_lin_vel delta of 2.0 * (0.21 - 0.11) = 0.20. With tracking_lin_vel weight 12.0,
+    the total_reward difference must equal exactly 12.0 * 2.0 * 0.10 = 2.40.
     """
     base_inputs = {
         "cmd_lin_vel": np.array([0.21, 0.0, 0.0], dtype=np.float32),
@@ -199,9 +199,9 @@ def test_speed_gradient_reward_gain_doubles():
     assert res_011["tracking_lin_vel"] == pytest.approx(2.0 * 0.11, abs=1e-5)
     assert res_021["tracking_lin_vel"] == pytest.approx(2.0 * 0.21, abs=1e-5)
 
-    # total_reward difference must reflect weight 3.0: 3.0 * 0.20 = 0.60
+    # Total reward preserves the stronger speed gradient and the raw reward contract.
     total_delta = res_021["total_reward"] - res_011["total_reward"]
-    assert total_delta == pytest.approx(0.60, abs=1e-5)
+    assert total_delta == pytest.approx(2.40, abs=1e-5)
 
 
 def test_cyberduck_foot_clearance_target_matches_8cm_leg():

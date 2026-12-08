@@ -211,9 +211,11 @@ def test_slalom_corridor_bypass_penalty():
         assert bool(infos[1]["fallen"]) is False
         assert bool(dones[1]) is False
 
-        # Env 0 must receive fall penalty (-5.0) relative to non-fallen baseline
-        fall_penalty = float(runner.cfg.REWARD_WEIGHTS.get("fall_penalty", -5.0))
-        assert rewards[0] < rewards[1] + fall_penalty + 1.0
+        # Check the exact penalty against this env's own pre-terminal reward.
+        # The other env has different contact dynamics and velocity tracking.
+        fall_penalty = float(runner.cfg.REWARD_WEIGHTS["fall_penalty"])
+        assert rewards[0] == pytest.approx(infos[0]["total_reward"] + fall_penalty, abs=1e-5)
+        assert rewards[1] == pytest.approx(infos[1]["total_reward"], abs=1e-5)
 
         # Outside pillar zone (x = 0.10m < 0.20m), y = 0.60m should NOT trigger corridor_fallen
         runner.datas[0].qpos[0] = 0.10

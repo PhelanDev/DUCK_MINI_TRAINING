@@ -333,7 +333,7 @@ def test_initial_policy_rollout_eplen_and_valloss_stability():
 
 
 def test_ppo_iteration_1_valloss_not_exploding(tmp_path):
-    """Verify that 1 iteration of train_ppo produces value_loss < 80.0 (preventing ValLoss = 3390 spike)."""
+    """Bound initial critic loss in the original velocity-reward units."""
     from tools.train.train_ppo import train_ppo
     res = train_ppo(
         num_envs=4,
@@ -345,7 +345,12 @@ def test_ppo_iteration_1_valloss_not_exploding(tmp_path):
         best_save_path=str(tmp_path / "test_ppo_best.pt"),
     )
     v_loss = res["metrics"]["value_loss"]
-    assert v_loss < 80.0, f"Iteration 1 value_loss should be < 80.0, got {v_loss}"
+    # PPO uses smooth L1 loss, whose large-error branch scales linearly.
+    reward_scale = _DEFAULT_CFG.REWARD_WEIGHTS["tracking_lin_vel"] / 3.0
+    normalized_loss = v_loss / reward_scale
+    assert np.isfinite(v_loss) and normalized_loss < 80.0, (
+        f"Iteration 1 value_loss in original reward units should be < 80.0, got {normalized_loss}"
+    )
 
 
 def test_interactive_viewer_observation_phase_clock_parity():

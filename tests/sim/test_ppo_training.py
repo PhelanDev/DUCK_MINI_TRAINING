@@ -1920,18 +1920,18 @@ def test_train_ppo_defaults_to_stairs_and_forwards_delay_to_eval_runner(monkeypa
 
 
 @pytest.mark.parametrize("stage,steps", [(0, 750), (1, 900), (2, 1200), (3, 1200)])
-def test_curriculum_v7_protocol_has_shared_goal_and_horizon(stage, steps):
+def test_curriculum_v8_protocol_has_shared_goal_and_horizon(stage, steps):
     import tools.train.train_ppo as ppo
     from sim.env.terrain_curriculum import stage_goal_xy
 
     protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=stage)
-    assert protocol["version"] == 7 and protocol["max_steps"] == steps
+    assert protocol["version"] == 8 and protocol["max_steps"] == steps
     assert protocol["goal_xy"] == list(stage_goal_xy(stage))
     assert protocol["goal_hold_s"] == 1.0 and protocol["strict_goal_selection"] is True
     assert protocol["foot_flatness_penalty"] == -4.0
     assert ppo.deterministic_eval_horizon(stage, "curriculum") == steps
     flat = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "flat", 37, True, stage=stage)
-    assert flat["version"] == 3 and flat["max_steps"] == 500
+    assert flat["version"] == 4 and flat["max_steps"] == 500
     assert "goal_xy" not in flat and "strict_goal_selection" not in flat
 
 
@@ -1999,10 +1999,10 @@ def test_ppo_deterministic_evaluation_horizon_contract():
     import tools.train.train_ppo as ppo
 
     protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True)
-    assert protocol["version"] == 7
+    assert protocol["version"] == 8
     assert protocol["max_steps"] == 750
     stage3_protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=3)
-    assert stage3_protocol["version"] == 7
+    assert stage3_protocol["version"] == 8
     assert stage3_protocol["foot_flatness_penalty"] == -4.0
     assert stage3_protocol["strict_goal_selection"] is True
     assert stage3_protocol["goal_xy"] == [3.7, 0.0]
@@ -2046,7 +2046,7 @@ def test_deterministic_protocol_pillar_settings_are_stage3_only(terrain, stage):
     if terrain == "curriculum" and stage == 3:
         assert randomized == dict(nominal, randomize_pillars=True, pillar_density=0.8, pillar_jitter=0.04)
     else:
-        assert nominal["version"] == (7 if terrain == "curriculum" else 3)
+        assert nominal["version"] == (8 if terrain == "curriculum" else 4)
         assert nominal["max_steps"] == ppo.stage_max_episode_steps(stage, terrain)
         assert randomized == nominal
 

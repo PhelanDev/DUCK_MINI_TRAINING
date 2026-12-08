@@ -413,7 +413,7 @@ def deterministic_eval_protocol(
     path = Path(model_path).resolve()
     stage3 = terrain_mode == "curriculum" and int(stage) == 3
     protocol = {
-        "version": 7 if terrain_mode == "curriculum" else 3,
+        "version": 8 if terrain_mode == "curriculum" else 4,
         "commands": [0.18, 0.22, 0.25], "seeds": [0, 1, 2],
         "friction": 1.2, "max_steps": deterministic_eval_horizon(stage, terrain_mode),
         "control_dt": 0.02,
@@ -421,6 +421,7 @@ def deterministic_eval_protocol(
         "terrain_mode": terrain_mode, "obs_dim": obs_dim,
         "squash_actions": bool(squash_actions), "mode": "walk",
         "max_action_delay": int(max_action_delay),
+        "reward_weights": dict(_DEFAULT_CFG.REWARD_WEIGHTS),
     }
     if terrain_mode == "curriculum":
         protocol.update(goal_xy=list(stage_goal_xy(stage)), goal_hold_s=1.0, strict_goal_selection=True)
@@ -456,19 +457,26 @@ def select_deterministic_candidate(candidate, previous):
         return True, "qualified_higher_stage"
     if previous["protocol"] != candidate["protocol"]:
         old_protocol, new_protocol = previous["protocol"], candidate["protocol"]
-        migration_fields = {"version", "max_steps", "stage3_selection", "foot_flatness_penalty",
-                            "randomize_pillars", "pillar_density", "pillar_jitter",
-                            "goal_xy", "goal_hold_s", "strict_goal_selection"}
+        curriculum = new_protocol.get("terrain_mode") == "curriculum"
+        old_version = old_protocol.get("version", 0)
+        new_version = new_protocol.get("version", 0)
+        migration_fields = {"version", "reward_weights"}
+        if curriculum and old_version < 7:
+            migration_fields.update({"max_steps", "stage3_selection", "foot_flatness_penalty",
+                                     "randomize_pillars", "pillar_density", "pillar_jitter",
+                                     "goal_xy", "goal_hold_s", "strict_goal_selection"})
         old_comparable = {k: v for k, v in old_protocol.items() if k not in migration_fields}
         new_comparable = {k: v for k, v in new_protocol.items() if k not in migration_fields}
         if not (
-            new_protocol.get("terrain_mode") == "curriculum"
-            and old_protocol.get("version", 0) < 7 == new_protocol.get("version", 0)
-            and old_protocol.get("max_steps") in (500, 750, 900, 1200)
+            ((curriculum and old_version < 8 == new_version)
+             or (not curriculum and old_version == 3 and new_version == 4))
+            and old_protocol.get("max_steps") in ((500, 750, 900, 1200) if curriculum else (500,))
             and old_comparable == new_comparable
         ):
             return False, "incompatible_evaluation_protocol"
-        return True, "upgraded_curriculum_selection_protocol"
+        # Start a new baseline; scores from different reward scales are never ranked.
+        return True, ("upgraded_curriculum_selection_protocol" if curriculum
+                      else "upgraded_reward_evaluation_protocol")
     if (candidate["protocol"].get("terrain_mode") == "curriculum"
             and (candidate["protocol"].get("version", 0) >= 7
                  or candidate["stage"] == 3 and candidate["protocol"].get("version", 0) >= 5)):
