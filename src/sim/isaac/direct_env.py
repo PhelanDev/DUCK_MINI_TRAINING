@@ -6,6 +6,7 @@ import torch
 from robot.robot_spec import BASE_HEIGHT_M, JOINT_ORDER
 from sim.isaac.contract import (
     ISAAC_CONTRACT, compute_gait_phase_torch, compute_locomotion_rewards_torch,
+    compute_sole_clearance_torch,
     compute_pd_torques_torch, compute_terminations_torch, pack_actor_obs_37,
     pack_critic_obs_48, projected_gravity_torch, scale_and_rate_limit_actions_torch,
 )
@@ -132,6 +133,11 @@ if ISAACLAB_AVAILABLE:
             self.standstill_time = torch.where(self.robot.data.root_lin_vel_b[:, 0] < 0.04, self.standstill_time + ISAAC_CONTRACT.control_dt, torch.zeros_like(self.standstill_time))
             dx = (self.robot.data.root_pos_w[:, 0] - self.prev_root_x).clamp(-0.02, 0.02)
             s_t, c_t = compute_gait_phase_torch(self.episode_steps)
+            sole_clearance = compute_sole_clearance_torch(
+                self.robot.data.body_pos_w[:, self._foot_body_ids],
+                self.robot.data.body_quat_w[:, self._foot_body_ids],
+                self.scene.env_origins[:, 2],
+            )
             rew, _ = compute_locomotion_rewards_torch(
                 self.robot.data.root_lin_vel_b, self.robot.data.root_ang_vel_b,
                 projected_gravity_torch(self.robot.data.root_quat_w), self.commands,
@@ -140,6 +146,7 @@ if ISAACLAB_AVAILABLE:
                 c_bin, self.robot.data.body_lin_vel_w[:, self._foot_body_ids, :2],
                 self.feet_air_time, touchdown.float(), dx, s_t, c_t, self._last_fallen,
                 double_support_time=self.double_support_time, standstill_time=self.standstill_time,
+                sole_clearance=sole_clearance, foot_contact_forces_z=f_z,
             )
             self.last_actions = self.raw_actions.clone()
             return rew

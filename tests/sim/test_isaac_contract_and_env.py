@@ -208,6 +208,55 @@ def test_isaac_rewards_and_symmetry_compatibility():
     assert rew[0].item() == pytest.approx(ref_walk["total_reward"], abs=1e-4)
 
 
+def test_isaac_and_mujoco_lift_reward_parity_at_stage0_clearance_band():
+    from sim.env.env_config import compute_reference_gait_targets
+    from sim.isaac.contract import compute_locomotion_rewards_torch, compute_sole_clearance_torch
+
+    foot_pos = torch.tensor([[[0.0, 0.0, 0.032], [0.0, 0.0, 0.032]]])
+    foot_quat = torch.tensor([[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]])
+    measured_clearance = compute_sole_clearance_torch(foot_pos, foot_quat, torch.zeros(1))
+    torch.testing.assert_close(measured_clearance, torch.full((1, 2), 0.022), atol=1e-6, rtol=0.0)
+
+    n = 2
+    base_lin = np.array([[0.20, 0.0, 0.0], [0.185, 0.0, 0.0]], dtype=np.float32)
+    commands = np.array([[0.20, 0.0, 0.0]] * n, dtype=np.float32)
+    base_ang = np.zeros((n, 3), dtype=np.float32)
+    gravity = np.tile(np.array([0.0, 0.0, -1.0], dtype=np.float32), (n, 1))
+    joints = compute_reference_gait_targets(np.full(n, 0.8), np.full(n, 0.6))
+    zeros8 = np.zeros((n, 8), dtype=np.float32)
+    contact = np.tile(np.array([0.0, 1.0], dtype=np.float32), (n, 1))
+    contact4 = np.tile(np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32), (n, 1))
+    foot_vel = np.array([[[0.25, 0.0], [0.06, 0.0]], [[0.25, 0.0], [0.08, 0.0]]], dtype=np.float32)
+    foot_force = np.array([[[0.0, 0.0, 0.0], [0.0, 0.0, 12.0]]] * n, dtype=np.float32)
+    clearance = np.array([[0.0106, 0.0], [0.0155, 0.0]], dtype=np.float32)
+
+    np_total, np_terms = compute_rewards(
+        base_lin_vel=base_lin, cmd_lin_vel=commands, base_ang_vel=base_ang,
+        cmd_ang_vel=np.zeros(n, dtype=np.float32), proj_gravity=gravity,
+        joint_torques=zeros8, joint_vel=zeros8, joint_pos=joints,
+        foot_contact=contact4, foot_z=clearance, foot_vel_xy=foot_vel,
+        foot_contact_forces=foot_force, delta_root_x=base_lin[:, 0] * 0.02,
+        clock_sin=np.full(n, 0.8, dtype=np.float32), clock_cos=np.full(n, 0.6, dtype=np.float32),
+        return_components=True,
+    )
+    torch_total, torch_terms = compute_locomotion_rewards_torch(
+        torch.from_numpy(base_lin), torch.from_numpy(base_ang), torch.from_numpy(gravity),
+        torch.from_numpy(commands), torch.from_numpy(joints), torch.from_numpy(zeros8),
+        torch.from_numpy(zeros8), torch.from_numpy(zeros8), torch.from_numpy(zeros8),
+        torch.from_numpy(zeros8), torch.from_numpy(contact), torch.from_numpy(foot_vel),
+        torch.zeros((n, 2)), torch.zeros((n, 2)), torch.from_numpy(base_lin[:, 0] * 0.02),
+        torch.full((n,), 0.8), torch.full((n,), 0.6), torch.zeros(n, dtype=torch.bool),
+        weights=_DEFAULT_CFG.REWARD_WEIGHTS, sole_clearance=torch.from_numpy(clearance),
+        foot_contact_forces_z=torch.from_numpy(foot_force[..., 2]),
+    )
+
+    assert torch.isfinite(torch_total).all()
+    np.testing.assert_allclose(torch_terms["tracking_lin_vel"].numpy(), np_terms["tracking_lin_vel"], atol=1e-6)
+    np.testing.assert_allclose(torch_terms["foot_lift_reward"].numpy(), np_terms["foot_lift_reward"], atol=1e-6)
+    assert torch_terms["foot_lift_reward"][1] > torch_terms["foot_lift_reward"][0]
+    assert np_total["total_reward"][1] > np_total["total_reward"][0]
+
+
 @pytest.mark.parametrize("weights", [None, {}])
 def test_stop_pivot_and_forward_rewards_match_scalar_batch_and_torch(weights):
     from sim.env.env_config import compute_reference_gait_targets
@@ -237,6 +286,7 @@ def test_stop_pivot_and_forward_rewards_match_scalar_batch_and_torch(weights):
         foot_contact=contacts, foot_vel_xy=np.zeros((n, 2, 2), dtype=np.float32),
         feet_air_time=np.zeros((n, 2), dtype=np.float32), feet_touchdown=np.zeros((n, 2), dtype=np.float32),
         delta_root_x=zeros, clock_sin=phase_s, clock_cos=phase_c,
+        standstill_time=np.where(lin[:, 0] < threshold, 0.10, 0.0).astype(np.float32),
     )
     _, batch_terms = compute_rewards(**args, weights=weights, return_components=True)
     tensor = torch.from_numpy
@@ -245,8 +295,9 @@ def test_stop_pivot_and_forward_rewards_match_scalar_batch_and_torch(weights):
         tensor(zeros8), tensor(zeros8), tensor(zeros8), tensor(zeros8), tensor(zeros8),
         tensor(contacts), tensor(args["foot_vel_xy"]), tensor(args["feet_air_time"]), tensor(args["feet_touchdown"]),
         tensor(zeros), tensor(phase_s), tensor(phase_c), torch.zeros(n, dtype=torch.bool), weights=weights,
+        standstill_time=tensor(args["standstill_time"]),
     )
-    keys = ("tracking_lin_vel", "tracking_ang_vel", "foot_contact", "gait_sync", "gait_imitation")
+    keys = ("tracking_lin_vel", "tracking_ang_vel", "standstill_penalty", "foot_contact", "gait_sync", "gait_imitation")
     for key in keys:
         np.testing.assert_allclose(terms[key].numpy(), batch_terms[key], atol=1e-6, err_msg=key)
         assert terms[key].dtype == torch.float32
@@ -261,12 +312,12 @@ def test_stop_pivot_and_forward_rewards_match_scalar_batch_and_torch(weights):
     assert terms["gait_imitation"][-1] == pytest.approx(0.40)
 
 
-def test_tracking_ang_vel_weight_matches_numpy_and_isaac_contract():
+@pytest.mark.parametrize("weights", [None, {}])
+def test_tracking_ang_vel_weight_matches_numpy_and_isaac_contract(weights):
     from sim.env.env_config import compute_reference_gait_targets
     from sim.isaac.contract import compute_locomotion_rewards_torch
 
-    assert _DEFAULT_CFG.REWARD_WEIGHTS["tracking_ang_vel"] == pytest.approx(1.5)
-    weights = dict(_DEFAULT_CFG.REWARD_WEIGHTS)
+    assert _DEFAULT_CFG.REWARD_WEIGHTS["tracking_ang_vel"] == pytest.approx(4.0)
     base_lin = np.array([[0.20, 0.0, 0.0]], dtype=np.float32)
     cmd_lin = np.array([[0.20, 0.0, 0.0]], dtype=np.float32)
     base_ang = np.array([[0.0, 0.0, 0.10]], dtype=np.float32)
@@ -310,7 +361,7 @@ def test_tracking_ang_vel_weight_matches_numpy_and_isaac_contract():
         weights=weights,
     )
 
-    expected = 1.5 * np.exp(-((0.10 - 0.30) ** 2) / 0.25)
+    expected = 4.0 * np.exp(-((0.10 - 0.30) ** 2) / 0.25)
     assert numpy_terms["tracking_ang_vel"][0] == pytest.approx(expected, abs=1e-6)
     assert torch_terms["tracking_ang_vel"][0].item() == pytest.approx(expected, abs=1e-6)
     np.testing.assert_allclose(
@@ -318,8 +369,9 @@ def test_tracking_ang_vel_weight_matches_numpy_and_isaac_contract():
     )
 
 
-def test_isaac_contract_stays_within_two_hundred_lines():
-    assert len((REPO_ROOT / "src/sim/isaac/contract.py").read_text().splitlines()) <= 200
+def test_isaac_contract_stays_within_two_hundred_fifty_lines():
+    # Include sole-clearance geometry and foot-lift reward parity in the size budget.
+    assert len((REPO_ROOT / "src/sim/isaac/contract.py").read_text().splitlines()) <= 250
 
 
 def test_robot_asset_spec_prevents_common_isaac_import_bugs():

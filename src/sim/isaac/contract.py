@@ -50,6 +50,28 @@ def quat_rotate_inverse_torch(q_wxyz: torch.Tensor, v: torch.Tensor) -> torch.Te
     t = 2.0 * torch.linalg.cross(qv, v, dim=-1)
     return v + qw * t + torch.linalg.cross(qv, t, dim=-1)
 
+def compute_sole_clearance_torch(
+    foot_body_pos_w: torch.Tensor, foot_body_quat_wxyz: torch.Tensor, floor_z: torch.Tensor,
+) -> torch.Tensor:
+    """Measure the CyberDuck sole-box clearance above Isaac's flat ground plane."""
+    dtype, device = foot_body_pos_w.dtype, foot_body_pos_w.device
+    signs = torch.tensor(
+        [[sx, sy, sz] for sx in (-1.0, 1.0) for sy in (-1.0, 1.0) for sz in (-1.0, 1.0)],
+        dtype=dtype, device=device,
+    )
+    center = torch.tensor([0.004, 0.0, -0.004], dtype=dtype, device=device)
+    half_size = torch.tensor([0.041, 0.023, 0.006], dtype=dtype, device=device)
+    local_corners = center + signs * half_size
+    corner_vec = local_corners.reshape(1, 1, 8, 3)
+
+    q = foot_body_quat_wxyz
+    qv = q[..., 1:4].unsqueeze(-2)
+    t = 2.0 * torch.linalg.cross(qv, corner_vec.expand(*q.shape[:-1], 8, 3), dim=-1)
+    rotated = corner_vec + q[..., 0, None, None] * t + torch.linalg.cross(qv, t, dim=-1)
+    world_z = foot_body_pos_w[..., 2, None] + rotated[..., 2]
+    local_floor_z = floor_z.reshape(-1, 1, 1)
+    return torch.clamp((world_z - local_floor_z).amin(dim=-1), min=0.0)
+
 def projected_gravity_torch(q_wxyz: torch.Tensor) -> torch.Tensor:
     w, x, y, z = q_wxyz[..., 0], q_wxyz[..., 1], q_wxyz[..., 2], q_wxyz[..., 3]
     return torch.stack((2.0 * (w * y - x * z), -2.0 * (w * x + y * z), 2.0 * (x * x + y * y) - 1.0), dim=-1)
@@ -132,6 +154,8 @@ def compute_locomotion_rewards_torch(
     clock_sin: torch.Tensor, clock_cos: torch.Tensor, fallen: torch.Tensor,
     double_support_time: Optional[torch.Tensor] = None, standstill_time: Optional[torch.Tensor] = None,
     weights: Optional[Dict[str, float]] = None,
+    sole_clearance: Optional[torch.Tensor] = None,
+    foot_contact_forces_z: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     w = _DEFAULT_CFG.REWARD_WEIGHTS if weights is None else weights
     dev, dt = base_lin_vel_body.device, base_lin_vel_body.dtype
@@ -149,7 +173,10 @@ def compute_locomotion_rewards_torch(
     st_scale = (1.0 + torch.clamp(standstill_time.clamp(min=0.0) / 0.10, 0.0, 3.0)) if standstill_time is not None else torch.ones_like(vx)
     standstill_dwell = ((standstill_time >= 0.10 - 1e-6) & active_walk) if standstill_time is not None else torch.zeros_like(active_walk)
     upright_scale = torch.where(is_double_dwell | standstill_dwell, 0.25, 1.0)
-    r_upright = torch.exp(-(proj_grav[:, 0].square() + proj_grav[:, 1].square() + (proj_grav[:, 2] + 1.0).square()) / 0.2) * upright_scale
+    r_upright_pose = torch.exp(
+        -(proj_grav[:, 0].square() + proj_grav[:, 1].square() + (proj_grav[:, 2] + 1.0).square()) / 0.2
+    )
+    r_upright = r_upright_pose * upright_scale
 
     is_moving_cmd = (commands[:, :2].norm(dim=-1) + cmd_yaw.abs()) > 0.05
     turn_cmd = (cmd_x <= 0.05) & (cmd_yaw.abs() > 0.05)
@@ -172,10 +199,25 @@ def compute_locomotion_rewards_torch(
     ref_legs = torch.stack((0.09 * l_lift + 0.18 * r_lift, -0.15 - 0.52 * l_lift + 0.12 * clock_cos, 0.15 + 0.52 * l_lift, -0.18 * l_lift - 0.09 * r_lift, -0.15 - 0.52 * r_lift - 0.12 * clock_cos, 0.15 + 0.52 * r_lift), dim=-1)
     r_imit = torch.exp(-(joint_pos[:, 2:8] - ref_legs).square().sum(dim=-1) / 0.15)
 
+    if sole_clearance is not None:
+        target_h = float(w.get("target_foot_height", 0.022))
+        lift_prog = torch.sqrt(torch.clamp(
+            (sole_clearance - 0.0005) / max(target_h - 0.0005, 1e-4), min=0.0, max=1.0
+        ))
+        if foot_contact_forces_z is None:
+            is_swing_lift = (foot_contact_binary <= 0.0).to(dt)
+        else:
+            is_swing_lift = (foot_contact_forces_z.abs() < 1.0).to(dt)
+        raw_lift = (lift_prog * is_swing_lift).sum(dim=-1)
+        lift_gate = ((active_walk & (vx > 0.02)) | turn_progress).to(dt)
+        r_foot_lift = raw_lift * lift_gate * r_upright_pose
+    else:
+        r_foot_lift = torch.zeros_like(vx)
+
     terms: Dict[str, torch.Tensor] = {
         "tracking_lin_vel": float(w.get("tracking_lin_vel", 12.0)) * r_track_lin,
         "upright": float(w.get("upright", 1.5)) * r_upright,
-        "tracking_ang_vel": forward_gate * float(w.get("tracking_ang_vel", 1.5)) * torch.exp(-(base_ang_vel_body[:, 2] - cmd_yaw).square() / 0.25),
+        "tracking_ang_vel": forward_gate * float(w.get("tracking_ang_vel", 4.0)) * torch.exp(-(base_ang_vel_body[:, 2] - cmd_yaw).square() / 0.25),
         "foot_contact": forward_gate * float(w.get("foot_contact", 1.0)) * r_fc,
         "orientation_penalty": float(w.get("orientation_penalty", -2.0)) * (2.0 * proj_grav[:, 0].square() + proj_grav[:, 1].square()),
         "ang_vel_xy_penalty": float(w.get("ang_vel_xy_penalty", -0.05)) * (base_ang_vel_body[:, 0].square() + base_ang_vel_body[:, 1].square()),
@@ -186,8 +228,9 @@ def compute_locomotion_rewards_torch(
         "action_rate_penalty": float(w.get("action_rate_penalty", -0.10)) * (actions - last_actions).square().sum(dim=-1),
         "backward_vel_penalty": float(w.get("backward_vel_penalty", -2.0)) * torch.where((vx < -0.01) & active_walk, 1.0 + 5.0 * vx.abs(), 0.0),
         "foot_slip_penalty": float(w.get("foot_slip_penalty", -2.5)) * (foot_vel_xy.square().sum(dim=-1) * (foot_contact_binary > 0.5).to(dt)).sum(dim=-1),
+        "foot_lift_reward": float(w.get("foot_lift_reward", 8.0)) * r_foot_lift,
         "alive_bonus": float(w.get("alive_bonus", 0.05)) * torch.where(active_walk & (vx <= 0.02), 0.0, 1.0),
-        "standstill_penalty": float(w.get("standstill_penalty", -0.5)) * torch.where((vx < 0.05) & active_walk, st_scale, 0.0),
+        "standstill_penalty": float(w.get("standstill_penalty", -0.75)) * torch.where((vx < 0.05) & active_walk, st_scale, 0.0),
         "double_support_penalty": float(w.get("double_support_penalty", -1.2)) * is_double_dwell.to(dt),
         "feet_air_time": float(w.get("feet_air_time", 4.0)) * r_air,
         "joint_limit_penalty": -abs(float(w.get("joint_limit_penalty", -0.2))) * lim_pen.square().sum(dim=-1),

@@ -413,7 +413,7 @@ def deterministic_eval_protocol(
     path = Path(model_path).resolve()
     stage3 = terrain_mode == "curriculum" and int(stage) == 3
     protocol = {
-        "version": 8 if terrain_mode == "curriculum" else 4,
+        "version": 9 if terrain_mode == "curriculum" else 5,
         "commands": [0.18, 0.22, 0.25], "seeds": [0, 1, 2],
         "friction": 1.2, "max_steps": deterministic_eval_horizon(stage, terrain_mode),
         "control_dt": 0.02,
@@ -468,8 +468,8 @@ def select_deterministic_candidate(candidate, previous):
         old_comparable = {k: v for k, v in old_protocol.items() if k not in migration_fields}
         new_comparable = {k: v for k, v in new_protocol.items() if k not in migration_fields}
         if not (
-            ((curriculum and old_version < 8 == new_version)
-             or (not curriculum and old_version == 3 and new_version == 4))
+            ((curriculum and old_version < 9 == new_version)
+             or (not curriculum and old_version < 5 == new_version))
             and old_protocol.get("max_steps") in ((500, 750, 900, 1200) if curriculum else (500,))
             and old_comparable == new_comparable
         ):

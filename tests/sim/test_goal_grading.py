@@ -41,7 +41,7 @@ def test_goal_entry_holds_stop_for_one_second_and_bootstraps(monkeypatch, stage,
                 np.testing.assert_array_equal(runner.last_stage3_commands[0], 0)
             terms = info["reward_components"] if fast else info[0]["reward_components"]
             assert terms["heading_penalty"] == 0
-            assert terms["goal_hold_reward"] == pytest.approx(14)
+            assert terms["goal_hold_reward"] == pytest.approx(24)
             assert terms["goal_reached_bonus"] == (100 if tick == 50 else 0)
             assert terms["miss_goal_penalty"] == 0
         if fast:

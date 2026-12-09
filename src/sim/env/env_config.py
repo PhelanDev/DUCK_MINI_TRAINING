@@ -182,7 +182,8 @@ class MicroDuck8DoFConfig:
         default_factory=lambda: {
             # Keep commanded-speed progress worth more than a slower, prettier gait.
             "tracking_lin_vel": 12.0,
-            "tracking_ang_vel": 1.5,
+            # Following slalom steering must beat the cmd_x + 0.05 speed margin.
+            "tracking_ang_vel": 4.0,
             "upright": 1.5,
             "orientation_penalty": -2.0,
             "ang_vel_xy_penalty": -0.05,
@@ -201,17 +202,18 @@ class MicroDuck8DoFConfig:
             "sigma_obs": 0.3,
             "foot_clearance": 100.0,
             "target_foot_height": 0.022,
-            "foot_lift_reward": 2.5,
+            "foot_lift_reward": 8.0,
             "stumble": 1.5,
             "w_centering": 1.5,
             "stair_ascent": 1.5,
             "alive_bonus": 0.05,
             "fall_penalty": -15.0,
             # Replace the walking rewards disabled by the goal's stop command.
-            "goal_hold_reward": 14.0,
+            "goal_hold_reward": 24.0,
             "goal_reached_bonus": 100.0,
             "miss_goal_penalty": -15.0,
-            "standstill_penalty": -0.5,
+            # Offset the stronger yaw reward at the 0.10s standstill dwell gate.
+            "standstill_penalty": -0.75,
             "stage3_pivot_penalty": -4.0,
             "feet_air_time": 4.0,
             "emotion_tracking": 0.5,
@@ -1212,8 +1214,10 @@ def compute_rewards(
     else:
         r_stage3_pivot = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
 
-    # 10. Stair ascent elevation reward (x >= stair_start_x)
-    if root_x is not None and root_z is not None:
+    # 10. Stair ascent elevation reward (x >= stair_start_x). Curriculum stages
+    # explicitly opt in; standalone stairs and legacy callers keep their reward.
+    if (root_x is not None and root_z is not None
+            and (terrain_mode != "curriculum" or np.any(stairs_active_mask))):
         rx = np.asarray(root_x, dtype=np.float32)
         rz = np.asarray(root_z, dtype=np.float32)
         stair_mask = (rx >= float(stair_start_x)).astype(np.float32)
@@ -1501,7 +1505,7 @@ def compute_rewards(
     raw_weighted_terms: Dict[str, Union[float, np.ndarray]] = {
         "tracking_lin_vel": weights.get("tracking_lin_vel", 12.0) * r_track_lin_vel,
         "upright": weights.get("upright", 1.5) * r_upright * upright_dwell_scale,
-        "tracking_ang_vel": forward_gate * weights.get("tracking_ang_vel", 1.5) * r_track_ang_vel,
+        "tracking_ang_vel": forward_gate * weights.get("tracking_ang_vel", 4.0) * r_track_ang_vel,
         "foot_contact": forward_gate * weights.get("foot_contact", 1.0) * r_foot_contact,
         "emotion_tracking": forward_gate * weights.get("emotion_tracking", 0.5) * r_emotion,
         "orientation_penalty": weights.get("orientation_penalty", -2.0) * r_orientation_penalty,
@@ -1517,14 +1521,14 @@ def compute_rewards(
         "obstacle_avoidance": weights.get("obstacle_avoidance", 0.2) * r_obstacle,
         "corridor_clearance": weights.get("corridor_clearance", 0.4) * r_corridor_clearance,
         "foot_clearance": weights.get("foot_clearance", 100.0) * r_clearance,
-        "foot_lift_reward": weights.get("foot_lift_reward", 2.5) * r_foot_lift,
+        "foot_lift_reward": weights.get("foot_lift_reward", 8.0) * r_foot_lift,
         "stumble": weights.get("stumble", 1.5) * r_stumble,
         "w_centering": weights.get("w_centering", 1.5) * r_centering if (terrain_mode == "stairs" or stair_corridor_half_w is not None) else zero_val,
         "stair_ascent": weights.get("stair_ascent", 0.0) * r_stair_ascent,
         "stair_speed_match": r_stair_speed_match,
         "stage3_pivot_penalty": weights.get("stage3_pivot_penalty", -4.0) * r_stage3_pivot,
         "alive_bonus": weights.get("alive_bonus", 0.05) * r_alive,
-        "standstill_penalty": weights.get("standstill_penalty", -0.5) * r_standstill,
+        "standstill_penalty": weights.get("standstill_penalty", -0.75) * r_standstill,
         "double_support_penalty": weights.get("double_support_penalty", -1.2) * r_double_support,
         "feet_air_time": weights.get("feet_air_time", 4.0) * r_feet_air_time,
         "sitting_pose": weights.get("sitting_pose", 2.0) * r_sit,

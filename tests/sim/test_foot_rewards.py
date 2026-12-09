@@ -137,7 +137,7 @@ def test_mg996r_sole_clearance_and_reference_gait_contract():
     cfg = MicroDuck8DoFConfig()
     assert cfg.REWARD_WEIGHTS["target_foot_height"] == pytest.approx(0.022)
     assert cfg.REWARD_WEIGHTS["foot_clearance"] == pytest.approx(100.0)
-    assert cfg.REWARD_WEIGHTS["foot_lift_reward"] == pytest.approx(2.5)
+    assert cfg.REWARD_WEIGHTS["foot_lift_reward"] == pytest.approx(8.0)
     assert cfg.REWARD_WEIGHTS["ang_vel_xy_penalty"] == pytest.approx(-0.05)
     assert cfg.REWARD_WEIGHTS["joint_vel_penalty"] == pytest.approx(-0.004)
     assert cfg.REWARD_WEIGHTS["fall_penalty"] == pytest.approx(-15.0)
@@ -184,7 +184,7 @@ def test_mg996r_sole_clearance_and_reference_gait_contract():
         runner._compute_sole_clearance = lambda: np.array([[0.022, 0.0]], dtype=np.float32)
         _, _, _, infos = runner.step(np.zeros((1, 8), dtype=np.float32))
         assert infos[0]["reward_components"]["foot_clearance"] == pytest.approx(0.0, abs=1e-6)
-        assert infos[0]["reward_components"]["foot_lift_reward"] == pytest.approx(2.5, abs=0.05)
+        assert infos[0]["reward_components"]["foot_lift_reward"] == pytest.approx(8.0, abs=0.05)
     finally:
         runner.close()
 
@@ -439,10 +439,10 @@ def test_gait_imitation_weight_and_fallback_are_point_four():
         assert compute_rewards(**args, weights=weights)["gait_imitation"] == pytest.approx(0.40)
 
 
-def test_tracking_ang_vel_weight_is_one_point_five():
+def test_tracking_ang_vel_weight_is_four():
     from sim.env.env_config import MicroDuck8DoFConfig
 
-    assert MicroDuck8DoFConfig().REWARD_WEIGHTS["tracking_ang_vel"] == pytest.approx(1.5)
+    assert MicroDuck8DoFConfig().REWARD_WEIGHTS["tracking_ang_vel"] == pytest.approx(4.0)
 
 
 def test_straight_heading_override_applies_for_turning_commands_with_scalar_batch_parity():

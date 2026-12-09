@@ -199,7 +199,7 @@ def test_audit_4_alive_bonus_and_standstill_penalty():
     assert alive_weight <= 0.05, f"Alive bonus {alive_weight} must be <= 0.05 to prevent standing reward milking"
 
     # Standing still under WALK command:
-    # v_x = 0.0, cmd_x = 0.20 -> standstill penalty (-0.50) + alive bonus (+0.05) = net -0.45
+    # v_x = 0.0, cmd_x = 0.20 -> standstill penalty (-0.75) + alive bonus (+0.05) = net -0.70
     cmd_lin_vel = np.array([0.20, 0.0, 0.0], dtype=np.float32)
     vel_still = np.array([0.0, 0.0, 0.0], dtype=np.float32)
     rew_still = compute_rewards(
@@ -481,7 +481,7 @@ def test_audit_10_multimode_unauthorized_pose():
     )
     assert rew_walk["r_sit"] == 0.0, "r_sit must be zero when commanded WALK"
     assert rew_walk["r_lie"] == 0.0, "r_lie must be zero when commanded WALK"
-    assert rew_walk["standstill_penalty"] == -0.5, "Standstill must be active under WALK command"
+    assert rew_walk["standstill_penalty"] == -0.75, "Standstill must be active under WALK command"
 
     # In SIT or LIE mode: standstill penalty is suppressed (0.0)
     rew_sit = compute_rewards(
