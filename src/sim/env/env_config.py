@@ -203,6 +203,14 @@ class MicroDuck8DoFConfig:
             "foot_clearance": 100.0,
             "target_foot_height": 0.022,
             "foot_lift_reward": 8.0,
+            # Stage 3 retains the gait scale of the checkpoint that can climb
+            # 10mm risers. The stronger flat/slalom incentives above remain for
+            # Stages 0-2; applying them to the gauntlet inverted its stair margin.
+            "stage3_tracking_lin_vel": 3.0,
+            "stage3_tracking_ang_vel": 1.5,
+            "stage3_foot_lift_reward": 2.5,
+            "stage3_stair_flatness_scale": 0.25,
+            "stage3_fall_penalty": -30.0,
             "stumble": 1.5,
             "w_centering": 1.5,
             "stair_ascent": 1.5,
@@ -776,6 +784,20 @@ def compute_rewards(
     is_batch = base_lin.ndim > 1
     scan_mask = np.asarray(head_scan_active, dtype=bool)
     stairs_active_mask = np.asarray(curriculum_stairs_active, dtype=bool)
+    # This runner mask identifies Stage 3, excluding flat-retention episodes.
+    # Keep every movement, displacement, and dwell guard below unchanged.
+    stage3_lin_weight = np.where(stairs_active_mask, weights.get("stage3_tracking_lin_vel", 3.0),
+                                weights.get("tracking_lin_vel", 12.0))
+    stage3_ang_weight = np.where(stairs_active_mask, weights.get("stage3_tracking_ang_vel", 1.5),
+                                weights.get("tracking_ang_vel", 4.0))
+    stage3_lift_weight = np.where(stairs_active_mask, weights.get("stage3_foot_lift_reward", 2.5),
+                                 weights.get("foot_lift_reward", 8.0))
+    stair_flatness_scale = np.float32(1.0)
+    if root_x is not None:
+        stair_flatness_scale = np.where(
+            stairs_active_mask & (np.asarray(root_x, dtype=np.float32) >= np.float32(stair_start_x)),
+            np.float32(weights.get("stage3_stair_flatness_scale", 0.25)), np.float32(1.0),
+        )
     use_runner_contract = (
         (delta_root_x is not None)
         or (standstill_time is not None)
@@ -1503,9 +1525,9 @@ def compute_rewards(
         r_action_over_limit = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
 
     raw_weighted_terms: Dict[str, Union[float, np.ndarray]] = {
-        "tracking_lin_vel": weights.get("tracking_lin_vel", 12.0) * r_track_lin_vel,
+        "tracking_lin_vel": stage3_lin_weight * r_track_lin_vel,
         "upright": weights.get("upright", 1.5) * r_upright * upright_dwell_scale,
-        "tracking_ang_vel": forward_gate * weights.get("tracking_ang_vel", 4.0) * r_track_ang_vel,
+        "tracking_ang_vel": forward_gate * stage3_ang_weight * r_track_ang_vel,
         "foot_contact": forward_gate * weights.get("foot_contact", 1.0) * r_foot_contact,
         "emotion_tracking": forward_gate * weights.get("emotion_tracking", 0.5) * r_emotion,
         "orientation_penalty": weights.get("orientation_penalty", -2.0) * r_orientation_penalty,
@@ -1517,11 +1539,11 @@ def compute_rewards(
         "action_rate_penalty": weights.get("action_rate_penalty", -0.10) * r_action_rate_penalty,
         "backward_vel_penalty": weights.get("backward_vel_penalty", -2.0) * r_backward_vel,
         "foot_slip_penalty": weights.get("foot_slip_penalty", -2.5) * r_foot_slip,
-        "foot_flatness_penalty": weights.get("foot_flatness_penalty", -4.0) * r_foot_flatness,
+        "foot_flatness_penalty": weights.get("foot_flatness_penalty", -4.0) * stair_flatness_scale * r_foot_flatness,
         "obstacle_avoidance": weights.get("obstacle_avoidance", 0.2) * r_obstacle,
         "corridor_clearance": weights.get("corridor_clearance", 0.4) * r_corridor_clearance,
         "foot_clearance": weights.get("foot_clearance", 100.0) * r_clearance,
-        "foot_lift_reward": weights.get("foot_lift_reward", 8.0) * r_foot_lift,
+        "foot_lift_reward": stage3_lift_weight * r_foot_lift,
         "stumble": weights.get("stumble", 1.5) * r_stumble,
         "w_centering": weights.get("w_centering", 1.5) * r_centering if (terrain_mode == "stairs" or stair_corridor_half_w is not None) else zero_val,
         "stair_ascent": weights.get("stair_ascent", 0.0) * r_stair_ascent,

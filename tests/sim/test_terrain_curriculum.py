@@ -832,7 +832,7 @@ def test_runner_pure_commanded_pivots_reach_reward_swing_gate(monkeypatch, fast)
         runner.close()
 
 
-def test_stage3_mixed_spawns_are_balanced_flat_and_physically_clear():
+def test_stage3_mixed_spawns_are_balanced_and_physically_supported():
     import mujoco
     from sim.env.run_parallel_sim import ParallelSimRunner
 
@@ -851,22 +851,26 @@ def test_stage3_mixed_spawns_are_balanced_flat_and_physically_clear():
         np.testing.assert_allclose(starts, positions[:, 0], atol=1e-7)
         full = np.isclose(positions[:, 0], 0.0) & np.isclose(positions[:, 1], 0.0)
         approach = (positions[:, 0] >= 1.38) & (positions[:, 0] <= 1.52)
-        direct = (positions[:, 0] >= 1.56) & (positions[:, 0] <= 1.64)
+        direct = (((positions[:, 0] >= 1.79) & (positions[:, 0] <= 1.83))
+                  | ((positions[:, 0] >= 2.01) & (positions[:, 0] <= 2.05)))
         assert 36 <= int(full.sum()) <= 60
         assert 15 <= int(approach.sum()) <= 33
         assert 15 <= int(direct.sum()) <= 33
         assert int(full.sum() + approach.sum() + direct.sum()) == runner.num_envs
         assert np.all(positions[~full, 1] >= -0.15)
         assert np.all(positions[~full, 1] <= 0.15)
-        np.testing.assert_allclose(positions[:, 2], 0.202, atol=1e-7)
+        np.testing.assert_allclose(positions[~direct, 2], 0.202, atol=1e-7)
+        np.testing.assert_allclose(positions[direct, 2],
+                                   np.where(positions[direct, 0] < 1.92, 0.212, 0.222), atol=1e-7)
 
         protected = {
             mujoco.mj_name2id(runner.model, mujoco.mjtObj.mjOBJ_GEOM, name)
             for name in ("stair_step_1", "pillar_l3_left", "pillar_l3_right")
         }
-        for data in runner.datas:
+        for index, data in enumerate(runner.datas):
             assert all(
-                data.contact[i].geom1 not in protected and data.contact[i].geom2 not in protected
+                (data.contact[i].geom1 not in protected and data.contact[i].geom2 not in protected)
+                or (direct[index] and data.contact[i].dist >= -0.002)
                 for i in range(data.ncon)
             )
         _, _, dones, _ = runner.step(np.zeros((runner.num_envs, 8), dtype=np.float32))

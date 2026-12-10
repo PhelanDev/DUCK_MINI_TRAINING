@@ -136,7 +136,8 @@ def test_stage3_pivot_reward_is_below_forward_stair_progress_reward():
         swing_valid=np.zeros(2, dtype=bool),
         stair_start_x=1.65,
     )
-    assert pivot["total_reward"] == pytest.approx(1.55, abs=1e-5)
+    # Stage 3 restores yaw weight 4 -> 1.5, so this pivot loses another 2.5.
+    assert pivot["total_reward"] == pytest.approx(-0.95, abs=1e-5)
     assert climb["total_reward"] > pivot["total_reward"]
 
 

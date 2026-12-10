@@ -45,6 +45,10 @@ FRONT_SLALOM_PILLARS: Tuple[str, ...] = (
     "pillar_back",
 )
 
+# A leading sole reaches the first riser about 14cm before the trunk does.
+STAGE3_STAIR_APPROACH_LEAD_M = 0.15
+STAGE3_CLIMB_SPAWN_GEOMS = ("stair_step_1", "stair_step_2")
+
 _BASE_STAIR_X: Dict[str, float] = {
     "stair_step_1": 1.51,
     "stair_step_2": 1.73,

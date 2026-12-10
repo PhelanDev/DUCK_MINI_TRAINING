@@ -50,6 +50,8 @@ from sim.env.env_config import (
 from sim.env.terrain_curriculum import (
     ALL_PILLAR_NAMES,
     STAIR_STAGES,
+    STAGE3_CLIMB_SPAWN_GEOMS,
+    STAGE3_STAIR_APPROACH_LEAD_M,
     apply_stage,
     apply_stair_stage,
     randomize_pillars,
@@ -1021,6 +1023,7 @@ class ParallelSimRunner:
             self.current_emotions[env_idx] = self.rng.integers(0, NUM_EMOTIONS)
 
         spawn_x = spawn_y = spawn_yaw = 0.0
+        spawn_z = float(self.model.qpos0[2])
         if (
             self.stage3_flat_retention_prob > 0.0
             and self.terrain_mode == "curriculum"
@@ -1042,10 +1045,16 @@ class ParallelSimRunner:
                 spawn_y = float(self.rng.uniform(-0.15, 0.15))
                 spawn_yaw = float(self.rng.uniform(-0.20, 0.20))
             elif spawn_kind == 2:
-                spawn_x = float(self.rng.uniform(1.56, 1.64))
+                # Teach an actual ascent, rather than repeatedly starting a
+                # stationary gait with its first swing against the 10mm riser.
+                tread = str(self.rng.choice(STAGE3_CLIMB_SPAWN_GEOMS))
+                gid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_GEOM, tread)
+                half_range = float(self.model.geom_size[gid, 0]) - 0.09
+                spawn_x = float(self.model.geom_pos[gid, 0] + self.rng.uniform(-half_range, half_range))
+                spawn_z += float(self.model.geom_pos[gid, 2] + self.model.geom_size[gid, 2])
                 spawn_y = float(self.rng.uniform(-0.15, 0.15))
                 spawn_yaw = float(self.rng.uniform(-0.12, 0.12))
-        d.qpos[0:3] = [spawn_x, spawn_y, self.model.qpos0[2]]
+        d.qpos[0:3] = [spawn_x, spawn_y, spawn_z]
         d.qpos[3:7] = [math.cos(spawn_yaw / 2.0), 0.0, 0.0, math.sin(spawn_yaw / 2.0)]
         self.episode_start_x[env_idx] = spawn_x
         # Khởi tạo góc khớp ban đầu quanh tư thế danh định đứng cân bằng (chùng gối nhẹ)
@@ -1974,7 +1983,10 @@ class ParallelSimRunner:
             multiplicative_posture_reward=self.multiplicative_posture_reward,
             head_err_ema=(self.head_err_ema if self.enable_head_ema_penalty else None),
             action_over_limit_threshold=self.action_over_limit_threshold,
-            stair_start_x=(float(self.stair_min_x) - 0.05 if self._has_active_stairs() else 1.35),
+            stair_start_x=(
+                float(self.stair_min_x) - (STAGE3_STAIR_APPROACH_LEAD_M if curriculum_stairs else 0.05)
+                if self._has_active_stairs() else 1.35
+            ),
             head_scan_active=env_nav_active & ~in_goal,
             stair_corridor_half_w=(float(self.stair_half_w) if curriculum_stairs else None),
             curriculum_stairs_active=(
@@ -1990,6 +2002,10 @@ class ParallelSimRunner:
         self.last_feet_contact[:] = curr_contact
 
         fall_penalty = float(self.cfg.REWARD_WEIGHTS.get("fall_penalty", -15.0))
+        fall_penalty = np.where(
+            curriculum_stairs & ~self.ep_flat_retention,
+            float(self.cfg.REWARD_WEIGHTS.get("stage3_fall_penalty", -30.0)), fall_penalty,
+        )
         fall_penalty_vec = np.where(fallen, fall_penalty, 0.0).astype(np.float32)
         if np.any(fallen):
             rewards = (rewards + fall_penalty_vec).astype(np.float32)

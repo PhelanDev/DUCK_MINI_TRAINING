@@ -6,7 +6,7 @@ import torch
 from robot.robot_spec import BASE_HEIGHT_M, JOINT_ORDER
 from sim.isaac.contract import (
     ISAAC_CONTRACT, compute_gait_phase_torch, compute_locomotion_rewards_torch,
-    compute_sole_clearance_torch,
+    compute_sole_clearance_torch, compute_foot_pitch_torch,
     compute_pd_torques_torch, compute_terminations_torch, pack_actor_obs_37,
     pack_critic_obs_48, projected_gravity_torch, scale_and_rate_limit_actions_torch,
 )
@@ -147,6 +147,7 @@ if ISAACLAB_AVAILABLE:
                 self.feet_air_time, touchdown.float(), dx, s_t, c_t, self._last_fallen,
                 double_support_time=self.double_support_time, standstill_time=self.standstill_time,
                 sole_clearance=sole_clearance, foot_contact_forces_z=f_z,
+                foot_pitch=compute_foot_pitch_torch(self.robot.data.body_quat_w[:, self._foot_body_ids]),
             )
             self.last_actions = self.raw_actions.clone()
             return rew

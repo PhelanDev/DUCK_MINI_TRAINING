@@ -301,7 +301,7 @@ def test_stage_horizon_fits_command_speed_with_hold_and_startup_margin(stage):
 @pytest.mark.parametrize("terrain", ["curriculum", "flat", "stairs", "hurdles"])
 def test_reward_protocol_migrates_once_without_comparing_old_scores(terrain, stage):
     protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, terrain, 37, True, stage=stage)
-    assert protocol["version"] == (9 if terrain == "curriculum" else 5)
+    assert protocol["version"] == (10 if terrain == "curriculum" else 6)
     assert protocol["reward_weights"] == _DEFAULT_CFG.REWARD_WEIGHTS
     old_protocol = {k: v for k, v in protocol.items() if k != "reward_weights"}
     old_protocol["version"] -= 1
@@ -357,5 +357,5 @@ def test_resume_migrates_v8_best_to_new_reward_protocol(monkeypatch, tmp_path):
     best = torch.load(best_path, weights_only=False)
     latest = torch.load(options["save_path"], weights_only=False)
     assert best["iterations"] == 2 and best["best_selection"]["det_reward"] == 1.0
-    assert best["evaluation_protocol"]["version"] == 9
+    assert best["evaluation_protocol"]["version"] == 10
     assert best["best_selection"]["protocol"] == latest["best_selection"]["protocol"] == latest["evaluation_protocol"]

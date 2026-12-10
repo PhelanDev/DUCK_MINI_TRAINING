@@ -35,6 +35,7 @@ from sim.env.terrain_curriculum import (
     STAGES,
     STAIR_STAGES,
     STAGE_MIN_DISTANCE_X,
+    STAGE3_STAIR_APPROACH_LEAD_M,
     apply_stage,
     apply_stair_stage,
     next_stage,
@@ -405,6 +406,20 @@ def deterministic_eval_horizon(stage: int, terrain_mode: str) -> int:
     return stage_max_episode_steps(stage, terrain_mode)
 
 
+def effective_pillar_refresh_interval(
+    requested: int, rollout_steps: int, max_episode_steps: int, terrain_mode: str, stage: int,
+) -> int:
+    """Give Stage 3 at least two episode horizons between shared-layout resets.
+
+    Episodes start asynchronously after failures. One horizon per layout would
+    censor nearly every later full-course attempt; two lets any attempt starting
+    in the first half finish, including its goal hold. Other stages keep cadence.
+    """
+    if terrain_mode == "curriculum" and stage == 3:
+        return max(int(requested), math.ceil(2 * max_episode_steps / rollout_steps))
+    return int(requested)
+
+
 def deterministic_eval_protocol(
     model_path, terrain_mode, obs_dim, squash_actions, max_action_delay: int = 0, stage: int = 0,
     randomize_pillars: bool = False, pillar_density: float = 1.0, pillar_jitter: float = 0.06,
@@ -413,7 +428,7 @@ def deterministic_eval_protocol(
     path = Path(model_path).resolve()
     stage3 = terrain_mode == "curriculum" and int(stage) == 3
     protocol = {
-        "version": 9 if terrain_mode == "curriculum" else 5,
+        "version": 10 if terrain_mode == "curriculum" else 6,
         "commands": [0.18, 0.22, 0.25], "seeds": [0, 1, 2],
         "friction": 1.2, "max_steps": deterministic_eval_horizon(stage, terrain_mode),
         "control_dt": 0.02,
@@ -426,6 +441,8 @@ def deterministic_eval_protocol(
     if terrain_mode == "curriculum":
         protocol.update(goal_xy=list(stage_goal_xy(stage)), goal_hold_s=1.0, strict_goal_selection=True)
         protocol["foot_flatness_penalty"] = float(_DEFAULT_CFG.REWARD_WEIGHTS["foot_flatness_penalty"])
+        if stage3:
+            protocol["stair_approach_lead_m"] = STAGE3_STAIR_APPROACH_LEAD_M
         if stage3 and randomize_pillars:
             protocol.update(randomize_pillars=True, pillar_density=float(pillar_density),
                             pillar_jitter=float(pillar_jitter))
@@ -461,6 +478,8 @@ def select_deterministic_candidate(candidate, previous):
         old_version = old_protocol.get("version", 0)
         new_version = new_protocol.get("version", 0)
         migration_fields = {"version", "reward_weights"}
+        if curriculum and old_version < 10:
+            migration_fields.add("stair_approach_lead_m")
         if curriculum and old_version < 7:
             migration_fields.update({"max_steps", "stage3_selection", "foot_flatness_penalty",
                                      "randomize_pillars", "pillar_density", "pillar_jitter",
@@ -468,8 +487,8 @@ def select_deterministic_candidate(candidate, previous):
         old_comparable = {k: v for k, v in old_protocol.items() if k not in migration_fields}
         new_comparable = {k: v for k, v in new_protocol.items() if k not in migration_fields}
         if not (
-            ((curriculum and old_version < 9 == new_version)
-             or (not curriculum and old_version < 5 == new_version))
+            ((curriculum and old_version < 10 == new_version)
+             or (not curriculum and old_version < 6 == new_version))
             and old_protocol.get("max_steps") in ((500, 750, 900, 1200) if curriculum else (500,))
             and old_comparable == new_comparable
         ):
@@ -1199,14 +1218,24 @@ def train_ppo(
 
     start_iteration = loaded_iters + 1
     total_target_iters = loaded_iters + max_iterations
+    prior_refresh_interval = None
 
     try:
         for iteration in range(start_iteration, total_target_iters + 1):
             iter_start = time.perf_counter()
 
-            # Refresh pillar layouts only at full episode boundaries.
+            # Shared geometry changes require a synchronized reset. Leave enough
+            # time for asynchronous Stage 3 episodes to traverse the whole course.
             runner.randomize_dynamics()
-            if (iteration > start_iteration and (iteration - start_iteration) % pillar_refresh_interval == 0
+            refresh_interval = effective_pillar_refresh_interval(
+                pillar_refresh_interval, rollout_steps, runner.max_episode_steps, terrain_mode, current_stage,
+            )
+            if (verbose and randomize_pillars and refresh_interval != pillar_refresh_interval
+                    and refresh_interval != prior_refresh_interval):
+                print(f"[PPO] Stage {current_stage} pillar refresh: every {refresh_interval} iterations "
+                      f"({refresh_interval * rollout_steps} control steps; requested {pillar_refresh_interval}).")
+            prior_refresh_interval = refresh_interval
+            if (iteration > start_iteration and (iteration - start_iteration) % refresh_interval == 0
                     and randomize_pillars and runner._has_active_obstacles()):
                 current_obs_raw = runner.reset()
                 current_critic_raw = get_runner_critic_obs(raw_obs=current_obs_raw)
@@ -1506,6 +1535,7 @@ def train_ppo(
             metrics["mean_swing_clearance"] = float(mean_swing_clr)
             metrics["mean_heel_rate"] = float(mean_heel_rate)
             metrics["success_rate"] = float(cohort_success_rate)
+            metrics["terminal_reason_counts"] = dict(terminal_reason_counts)
             metrics["stage"] = current_stage
             metrics["hold_count"] = hold_count
 
@@ -1668,7 +1698,7 @@ def train_ppo(
                       f"{det_suffix} | Succ: {cohort_success_rate * 100:.0f}% | Fail(z/t/y/e/c): "
                       f"{terminal_reason_counts.get('z', 0)}/{terminal_reason_counts.get('tilt', 0)}/"
                       f"{terminal_reason_counts.get('yaw', 0)}/{terminal_reason_counts.get('edge', 0)}/"
-                      f"{terminal_reason_counts.get('corridor', 0)}", flush=True)
+                      f"{terminal_reason_counts.get('corridor', 0)} | Miss: {terminal_reason_counts.get('miss', 0)}", flush=True)
 
             # Periodic checkpoint saving (latest model)
             if not dry_run and save_interval > 0 and (iteration % save_interval == 0):

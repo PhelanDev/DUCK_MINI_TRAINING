@@ -12,7 +12,6 @@ from robot.robot_spec import (
 )
 from sim.env.env_config import _DEFAULT_CFG
 
-
 @dataclass(frozen=True)
 class IsaacContractSpec:
     model_name: str = MODEL_NAME
@@ -41,9 +40,7 @@ class IsaacContractSpec:
     joint_lower: Tuple[float, ...] = tuple(float(x) for x in _DEFAULT_CFG.low_limits)
     joint_upper: Tuple[float, ...] = tuple(float(x) for x in _DEFAULT_CFG.high_limits)
 
-
 ISAAC_CONTRACT = IsaacContractSpec()
-
 
 def quat_rotate_inverse_torch(q_wxyz: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     qw, qv = q_wxyz[..., 0:1], -q_wxyz[..., 1:4]
@@ -63,7 +60,6 @@ def compute_sole_clearance_torch(
     half_size = torch.tensor([0.041, 0.023, 0.006], dtype=dtype, device=device)
     local_corners = center + signs * half_size
     corner_vec = local_corners.reshape(1, 1, 8, 3)
-
     q = foot_body_quat_wxyz
     qv = q[..., 1:4].unsqueeze(-2)
     t = 2.0 * torch.linalg.cross(qv, corner_vec.expand(*q.shape[:-1], 8, 3), dim=-1)
@@ -75,6 +71,10 @@ def compute_sole_clearance_torch(
 def projected_gravity_torch(q_wxyz: torch.Tensor) -> torch.Tensor:
     w, x, y, z = q_wxyz[..., 0], q_wxyz[..., 1], q_wxyz[..., 2], q_wxyz[..., 3]
     return torch.stack((2.0 * (w * y - x * z), -2.0 * (w * x + y * z), 2.0 * (x * x + y * y) - 1.0), dim=-1)
+
+def compute_foot_pitch_torch(foot_quat_wxyz: torch.Tensor) -> torch.Tensor:
+    """World sole pitch, matching MuJoCo's asin(-geom_rotation[2, 0])."""
+    return torch.asin(torch.clamp(projected_gravity_torch(foot_quat_wxyz)[..., 0], -1.0, 1.0))
 
 def compute_gait_phase_torch(episode_steps: torch.Tensor, dt_control: float = CONTROL_DT_S, period: float = 0.8) -> Tuple[torch.Tensor, torch.Tensor]:
     phase = torch.remainder(episode_steps.float() * float(dt_control) / float(period), 1.0)
@@ -145,7 +145,6 @@ def compute_terminations_torch(
     fallen = (root_z < z_thresh) | tilt_fallen | (~finite)
     return fallen, (episode_steps >= int(max_episode_steps)) & (~fallen), new_tilt_count
 
-
 def compute_locomotion_rewards_torch(
     base_lin_vel_body: torch.Tensor, base_ang_vel_body: torch.Tensor, proj_grav: torch.Tensor,
     commands: torch.Tensor, joint_pos: torch.Tensor, joint_vel: torch.Tensor, last_joint_vel: torch.Tensor,
@@ -153,31 +152,33 @@ def compute_locomotion_rewards_torch(
     foot_vel_xy: torch.Tensor, feet_air_time: torch.Tensor, feet_touchdown: torch.Tensor, delta_root_x: torch.Tensor,
     clock_sin: torch.Tensor, clock_cos: torch.Tensor, fallen: torch.Tensor,
     double_support_time: Optional[torch.Tensor] = None, standstill_time: Optional[torch.Tensor] = None,
-    weights: Optional[Dict[str, float]] = None,
-    sole_clearance: Optional[torch.Tensor] = None,
-    foot_contact_forces_z: Optional[torch.Tensor] = None,
+    weights: Optional[Dict[str, float]] = None, sole_clearance: Optional[torch.Tensor] = None,
+    foot_contact_forces_z: Optional[torch.Tensor] = None, foot_pitch: Optional[torch.Tensor] = None,
+    curriculum_stairs_active: bool | torch.Tensor = False, root_x: Optional[torch.Tensor] = None,
+    root_z: Optional[torch.Tensor] = None, stair_start_x: float = 1.35,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     w = _DEFAULT_CFG.REWARD_WEIGHTS if weights is None else weights
     dev, dt = base_lin_vel_body.device, base_lin_vel_body.dtype
     vx, vy = base_lin_vel_body[:, 0], base_lin_vel_body[:, 1]
+    delta_root_x = torch.where(torch.isfinite(delta_root_x), delta_root_x, 0.0)
     cmd_x, cmd_y, cmd_yaw = commands[:, 0], commands[:, 1], commands[:, 2]
     active_walk = cmd_x > 0.05
-
+    stage3 = torch.as_tensor(curriculum_stairs_active, dtype=torch.bool, device=dev)
+    lin_weight = torch.where(stage3, float(w.get("stage3_tracking_lin_vel", 3.0)), float(w.get("tracking_lin_vel", 12.0)))
+    ang_weight = torch.where(stage3, float(w.get("stage3_tracking_ang_vel", 1.5)), float(w.get("tracking_ang_vel", 4.0)))
+    lift_weight = torch.where(stage3, float(w.get("stage3_foot_lift_reward", 2.5)), float(w.get("foot_lift_reward", 8.0)))
+    on_stairs = torch.zeros_like(active_walk) if root_x is None else stage3 & (root_x >= float(stair_start_x))
     fwd_reward = torch.where(active_walk, torch.where(vx >= 0.0, 2.0 * torch.minimum(vx, cmd_x + 0.05), 4.0 * vx), -2.0 * (vx - cmd_x).abs())
     r_track_lin = fwd_reward - 0.5 * (vy - cmd_y).square()
     is_double_dwell = (double_support_time > 0.12 + 1e-6) & active_walk if double_support_time is not None else torch.zeros_like(active_walk)
     r_track_lin = torch.where(is_double_dwell, torch.minimum(r_track_lin, torch.zeros_like(r_track_lin)), r_track_lin)
-
     forward_gate = torch.where(active_walk, torch.where(vx < 0.0, 0.0, torch.where(vx < 0.05, 0.2, 1.0)), 1.0)
     eff_dx = torch.where(delta_root_x > 0.0, torch.where(vx > 0.0, delta_root_x, 0.0), 2.0 * delta_root_x)
     st_scale = (1.0 + torch.clamp(standstill_time.clamp(min=0.0) / 0.10, 0.0, 3.0)) if standstill_time is not None else torch.ones_like(vx)
     standstill_dwell = ((standstill_time >= 0.10 - 1e-6) & active_walk) if standstill_time is not None else torch.zeros_like(active_walk)
     upright_scale = torch.where(is_double_dwell | standstill_dwell, 0.25, 1.0)
-    r_upright_pose = torch.exp(
-        -(proj_grav[:, 0].square() + proj_grav[:, 1].square() + (proj_grav[:, 2] + 1.0).square()) / 0.2
-    )
+    r_upright_pose = torch.exp(-(proj_grav[:, 0].square() + proj_grav[:, 1].square() + (proj_grav[:, 2] + 1.0).square()) / 0.2)
     r_upright = r_upright_pose * upright_scale
-
     is_moving_cmd = (commands[:, :2].norm(dim=-1) + cmd_yaw.abs()) > 0.05
     turn_cmd = (cmd_x <= 0.05) & (cmd_yaw.abs() > 0.05)
     turn_progress = turn_cmd & (base_ang_vel_body[:, 2].abs() > 0.05) & (base_ang_vel_body[:, 2] * cmd_yaw > 0.0)
@@ -185,39 +186,42 @@ def compute_locomotion_rewards_torch(
     r_fc = torch.where(is_moving_cmd, (num_c == 1).to(dt) * ((vx > 0.02) | turn_progress).to(dt), (num_c == 2).to(dt) * 0.5)
     r_fc = torch.where(is_moving_cmd & (vx < -1e-4) & ~turn_progress, 0.0, r_fc)
     r_air = (torch.clamp(feet_air_time - 0.08, 0.0, 0.40) * feet_touchdown).sum(dim=-1) * (commands[:, :2].norm(dim=-1) > 0.05).to(dt) * (vx > 0.02).to(dt)
-
     nom = torch.tensor(ISAAC_CONTRACT.nominal_joint_pos, dtype=dt, device=dev)
     lo, hi = torch.tensor(ISAAC_CONTRACT.joint_lower, dtype=dt, device=dev), torch.tensor(ISAAC_CONTRACT.joint_upper, dtype=dt, device=dev)
     margin = 0.05 * (hi - lo)
     lim_pen = (torch.clamp((lo + margin) - joint_pos, min=0.0) + torch.clamp(joint_pos - (hi - margin), min=0.0)) / margin
     leg_scale = torch.where(active_walk & (vx > 0.05) & (delta_root_x > 0.0), 0.25, 1.0)
-
     sync = (1.0 - (foot_contact_binary[:, 0] - (clock_sin < 0.0).to(dt)).abs()) + (1.0 - (foot_contact_binary[:, 1] - (clock_sin >= 0.0).to(dt)).abs())
     imit_gate = ((vx > 0.02) & active_walk).to(dt) * ((foot_contact_binary.sum(dim=-1)) > 0.0).to(dt)
     gait_gate = ((vx > 0.02) | turn_progress).to(dt) * is_moving_cmd.to(dt) * (num_c > 0).to(dt) * (1.0 - is_double_dwell.to(dt))
     l_lift, r_lift = torch.clamp(clock_sin, min=0.0).square(), torch.clamp(-clock_sin, min=0.0).square()
     ref_legs = torch.stack((0.09 * l_lift + 0.18 * r_lift, -0.15 - 0.52 * l_lift + 0.12 * clock_cos, 0.15 + 0.52 * l_lift, -0.18 * l_lift - 0.09 * r_lift, -0.15 - 0.52 * r_lift - 0.12 * clock_cos, 0.15 + 0.52 * r_lift), dim=-1)
     r_imit = torch.exp(-(joint_pos[:, 2:8] - ref_legs).square().sum(dim=-1) / 0.15)
-
     if sole_clearance is not None:
         target_h = float(w.get("target_foot_height", 0.022))
-        lift_prog = torch.sqrt(torch.clamp(
-            (sole_clearance - 0.0005) / max(target_h - 0.0005, 1e-4), min=0.0, max=1.0
-        ))
-        if foot_contact_forces_z is None:
-            is_swing_lift = (foot_contact_binary <= 0.0).to(dt)
-        else:
-            is_swing_lift = (foot_contact_forces_z.abs() < 1.0).to(dt)
+        lift_prog = torch.sqrt(torch.clamp((sole_clearance - 0.0005) / max(target_h - 0.0005, 1e-4), min=0.0, max=1.0))
+        is_swing_lift = (foot_contact_binary <= 0.0).to(dt) if foot_contact_forces_z is None else (foot_contact_forces_z.abs() < 1.0).to(dt)
         raw_lift = (lift_prog * is_swing_lift).sum(dim=-1)
         lift_gate = ((active_walk & (vx > 0.02)) | turn_progress).to(dt)
         r_foot_lift = raw_lift * lift_gate * r_upright_pose
     else:
         r_foot_lift = torch.zeros_like(vx)
-
+    r_flatness = torch.zeros_like(vx)
+    if foot_pitch is not None:
+        heel = torch.clamp(-foot_pitch - 0.035, min=0.0)
+        toe = torch.clamp(foot_pitch - 0.035, min=0.0)
+        contact = foot_contact_binary > 0.5 if foot_contact_forces_z is None else foot_contact_forces_z.abs() > 1.0
+        per_foot = 1.5 * (heel + 3.0 * heel.square()) + toe + 3.0 * toe.square()
+        r_flatness = (per_foot * torch.where(contact, 1.0, 0.20)).sum(dim=-1) * r_upright_pose
+    flatness_scale = torch.where(on_stairs, float(w.get("stage3_stair_flatness_scale", 0.25)), 1.0)
+    stair_gate = (on_stairs & active_walk & (vx > 0.05) & (delta_root_x > 0.0)).to(dt)
+    stair_speed = (2.0 * torch.exp(-(vx - cmd_x).square() / 0.005) + 80.0 * delta_root_x.clamp(min=0.0)) * stair_gate
+    ascent = torch.zeros_like(vx) if root_z is None else on_stairs.to(dt) * (root_z - (BASE_HEIGHT_M - 0.003)).clamp(0.0, 0.050) * 10.0
+    fall_weight = torch.where(stage3, float(w.get("stage3_fall_penalty", -30.0)), float(w.get("fall_penalty", -15.0)))
     terms: Dict[str, torch.Tensor] = {
-        "tracking_lin_vel": float(w.get("tracking_lin_vel", 12.0)) * r_track_lin,
+        "tracking_lin_vel": lin_weight * r_track_lin,
         "upright": float(w.get("upright", 1.5)) * r_upright,
-        "tracking_ang_vel": forward_gate * float(w.get("tracking_ang_vel", 4.0)) * torch.exp(-(base_ang_vel_body[:, 2] - cmd_yaw).square() / 0.25),
+        "tracking_ang_vel": forward_gate * ang_weight * torch.exp(-(base_ang_vel_body[:, 2] - cmd_yaw).square() / 0.25),
         "foot_contact": forward_gate * float(w.get("foot_contact", 1.0)) * r_fc,
         "orientation_penalty": float(w.get("orientation_penalty", -2.0)) * (2.0 * proj_grav[:, 0].square() + proj_grav[:, 1].square()),
         "ang_vel_xy_penalty": float(w.get("ang_vel_xy_penalty", -0.05)) * (base_ang_vel_body[:, 0].square() + base_ang_vel_body[:, 1].square()),
@@ -228,7 +232,10 @@ def compute_locomotion_rewards_torch(
         "action_rate_penalty": float(w.get("action_rate_penalty", -0.10)) * (actions - last_actions).square().sum(dim=-1),
         "backward_vel_penalty": float(w.get("backward_vel_penalty", -2.0)) * torch.where((vx < -0.01) & active_walk, 1.0 + 5.0 * vx.abs(), 0.0),
         "foot_slip_penalty": float(w.get("foot_slip_penalty", -2.5)) * (foot_vel_xy.square().sum(dim=-1) * (foot_contact_binary > 0.5).to(dt)).sum(dim=-1),
-        "foot_lift_reward": float(w.get("foot_lift_reward", 8.0)) * r_foot_lift,
+        "foot_flatness_penalty": float(w.get("foot_flatness_penalty", -4.0)) * flatness_scale * r_flatness,
+        "foot_lift_reward": lift_weight * r_foot_lift,
+        "stair_speed_match": stair_speed,
+        "stair_ascent": float(w.get("stair_ascent", 0.0)) * ascent,
         "alive_bonus": float(w.get("alive_bonus", 0.05)) * torch.where(active_walk & (vx <= 0.02), 0.0, 1.0),
         "standstill_penalty": float(w.get("standstill_penalty", -0.75)) * torch.where((vx < 0.05) & active_walk, st_scale, 0.0),
         "double_support_penalty": float(w.get("double_support_penalty", -1.2)) * is_double_dwell.to(dt),
@@ -238,6 +245,6 @@ def compute_locomotion_rewards_torch(
         "gait_sync": float(w.get("gait_sync", 1.2)) * sync * gait_gate,
         "gait_imitation": float(w.get("gait_imitation", 0.40)) * r_imit * imit_gate,
         "forward_progress": torch.where(active_walk, float(w.get("forward_progress", 40.0)) * eff_dx, 0.0),
-        "fall_penalty": torch.where(fallen, float(w.get("fall_penalty", -15.0)), 0.0),
+        "fall_penalty": torch.where(fallen, fall_weight, 0.0),
     }
     return sum(terms.values()), terms
