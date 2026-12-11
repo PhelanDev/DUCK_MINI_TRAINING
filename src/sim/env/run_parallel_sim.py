@@ -52,6 +52,7 @@ from sim.env.terrain_curriculum import (
     STAIR_STAGES,
     STAGE3_CLIMB_SPAWN_GEOMS,
     STAGE3_STAIR_APPROACH_LEAD_M,
+    STAGE3_TRANSFER_SPAWN_LEAD_M,
     apply_stage,
     apply_stair_stage,
     randomize_pillars,
@@ -415,6 +416,9 @@ class ParallelSimRunner:
         self.episode_start_x = np.zeros(self.num_envs, dtype=np.float32)
         self.ep_promo_eligible = np.ones(self.num_envs, dtype=bool)
         self.ep_flat_retention = np.zeros(self.num_envs, dtype=bool)
+        self.completed_stage3_cohorts = {
+            name: deque(maxlen=100) for name in ("full", "approach", "transfer", "tread")
+        }
         self.ep_guided_straight = np.zeros(self.num_envs, dtype=bool)
         self.ep_goal_task = np.zeros(self.num_envs, dtype=bool)
         self.ep_base_walk_vx = np.zeros(self.num_envs, dtype=np.float32)
@@ -669,6 +673,8 @@ class ParallelSimRunner:
             self.completed_distances_x.clear()
             self.completed_distances_y.clear()
             self.completed_episode_outcomes.clear()
+            for records in self.completed_stage3_cohorts.values():
+                records.clear()
             self.completed_swing_clearances.clear()
             self.completed_heel_rates.clear()
             self.ep_stance_heel_steps[:] = 0
@@ -1039,12 +1045,19 @@ class ParallelSimRunner:
             and self.terrain_mode == "curriculum"
             and self.curriculum_stage == 3
         ):
-            spawn_kind = int(self.rng.choice(3, p=(0.50, 0.25, 0.25)))
+            spawn_kind = int(self.rng.choice(4, p=(0.50, 0.125, 0.125, 0.25)))
             if spawn_kind == 1:
                 spawn_x = float(self.rng.uniform(1.38, 1.52))
                 spawn_y = float(self.rng.uniform(-0.15, 0.15))
                 spawn_yaw = float(self.rng.uniform(-0.20, 0.20))
             elif spawn_kind == 2:
+                # Tread starts skip the floor-to-first-step transfer. Practice
+                # it separately, centred and with the complete soles on floor.
+                near, far = STAGE3_TRANSFER_SPAWN_LEAD_M
+                spawn_x = float(self.rng.uniform(self.stair_min_x - far, self.stair_min_x - near))
+                spawn_y = float(self.rng.uniform(-0.05, 0.05))
+                spawn_yaw = float(self.rng.uniform(-0.08, 0.08))
+            elif spawn_kind == 3:
                 # Teach an actual ascent, rather than repeatedly starting a
                 # stationary gait with its first swing against the 10mm riser.
                 tread = str(self.rng.choice(STAGE3_CLIMB_SPAWN_GEOMS))
@@ -1180,6 +1193,7 @@ class ParallelSimRunner:
         self.cur_swing_peak[env_idx] = 0.0
         self.head_scanners[env_idx].reset()
         self.episode_steps[env_idx] = 0
+        self.tilt_exceed_count[env_idx] = 0
         self.feet_air_time[env_idx] = 0.0
         self.last_feet_contact[env_idx] = True
         if self.enable_auto_recovery and env_idx < len(self.recovery_controllers):
@@ -2033,6 +2047,16 @@ class ParallelSimRunner:
         delta_root_x_mean = float(np.mean(accepted_dx))
         standstill_time_mean = float(np.mean(self.standstill_time))
         terminal_distances_x = root_x - self.episode_start_x
+        if curriculum_stairs:
+            for i in np.flatnonzero(dones & ~self.ep_flat_retention & self.ep_goal_task):
+                start = float(self.episode_start_x[i])
+                cohort = ("full" if start <= 0.01 else "tread" if start >= self.stair_min_x
+                          else "transfer" if start >= self.stair_min_x - STAGE3_TRANSFER_SPAWN_LEAD_M[1] - 1e-6
+                          else "approach")
+                self.completed_stage3_cohorts[cohort].append({
+                    "distance_x": float(terminal_distances_x[i]), "terminal_x": float(root_x[i]),
+                    "success": bool(goal_completed[i]), "tilt": bool(tilt_fallen[i]),
+                })
         for i in np.where(dones & (self.ep_promo_eligible | self.ep_flat_retention) & (self.ep_stance_samples > 0))[0]:
             self.completed_heel_rates.append(float(self.ep_stance_heel_steps[i] / self.ep_stance_samples[i]))
 
@@ -2208,11 +2232,26 @@ class ParallelSimRunner:
             return float(np.mean(active_peaks[pos_peaks]))
         return 0.0
 
+    def get_stage3_cohort_metrics(self) -> Dict[str, Dict[str, float]]:
+        """Completed attempts per start type; partial goals never certify the full course."""
+        return {
+            name: {
+                "episodes": len(records),
+                **{key: float(np.mean([r[source] for r in records])) if records else 0.0
+                   for key, source in (("success_rate", "success"), ("distance_x", "distance_x"),
+                                       ("terminal_x", "terminal_x"), ("tilt_rate", "tilt"))},
+            }
+            for name, records in self.completed_stage3_cohorts.items()
+        }
+
     def get_success_rate(self, min_dist: float = 1.5) -> float:
         """Grade curriculum goal completion, retaining distance grading for other modes."""
         if self.terrain_mode == "curriculum":
             records = list(self.completed_episode_outcomes)
             if self.curriculum_stage == 3 and self._has_active_stairs():
+                full = self.completed_stage3_cohorts["full"]
+                if full:
+                    return float(np.mean([r["success"] for r in full]))
                 records = [rec for rec in records if rec[0] <= 0.01]
             if not records:
                 return 0.0

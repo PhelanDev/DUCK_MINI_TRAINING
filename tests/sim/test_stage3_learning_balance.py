@@ -115,7 +115,7 @@ def test_stage3_mixed_spawns_include_supported_climb_without_riser_overlap():
         positions = np.array([d.qpos[:3] for d in runner.datas])
         on_tread = positions[:, 2] > 0.207
         assert on_tread.sum() >= 15
-        assert not np.any((positions[:, 0] >= 1.56) & (positions[:, 0] <= 1.64))
+        assert not np.any((positions[:, 0] > 1.58) & (positions[:, 0] <= 1.70))
         for i in np.flatnonzero(on_tread):
             data = runner.datas[i]
             assert positions[i, 2] == pytest.approx(0.212 if positions[i, 0] < 1.92 else 0.222)
@@ -261,7 +261,7 @@ def test_stage3_planner_has_no_unforced_yaw_and_keeps_slew_bound():
     assert abs(slewed[2]) <= 0.119001
 
 
-@pytest.mark.parametrize("terrain,version", [("curriculum", 10), ("flat", 6)])
+@pytest.mark.parametrize("terrain,version", [("curriculum", 11), ("flat", 6)])
 def test_stage3_protocol_upgrade_never_compares_reward_scales(terrain, version):
     protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, terrain, 37, True, stage=3)
     assert protocol["version"] == version

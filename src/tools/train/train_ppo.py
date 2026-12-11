@@ -428,7 +428,7 @@ def deterministic_eval_protocol(
     path = Path(model_path).resolve()
     stage3 = terrain_mode == "curriculum" and int(stage) == 3
     protocol = {
-        "version": 10 if terrain_mode == "curriculum" else 6,
+        "version": 11 if terrain_mode == "curriculum" else 6,
         "commands": [0.18, 0.22, 0.25], "seeds": [0, 1, 2],
         "friction": 1.2, "max_steps": deterministic_eval_horizon(stage, terrain_mode),
         "control_dt": 0.02,
@@ -487,7 +487,7 @@ def select_deterministic_candidate(candidate, previous):
         old_comparable = {k: v for k, v in old_protocol.items() if k not in migration_fields}
         new_comparable = {k: v for k, v in new_protocol.items() if k not in migration_fields}
         if not (
-            ((curriculum and old_version < 10 == new_version)
+            ((curriculum and old_version < 11 == new_version)
              or (not curriculum and old_version < 6 == new_version))
             and old_protocol.get("max_steps") in ((500, 750, 900, 1200) if curriculum else (500,))
             and old_comparable == new_comparable
@@ -1536,6 +1536,8 @@ def train_ppo(
             metrics["mean_heel_rate"] = float(mean_heel_rate)
             metrics["success_rate"] = float(cohort_success_rate)
             metrics["terminal_reason_counts"] = dict(terminal_reason_counts)
+            if terrain_mode == "curriculum" and current_stage == 3 and hasattr(runner, "get_stage3_cohort_metrics"):
+                metrics["stage3_cohorts"] = runner.get_stage3_cohort_metrics()
             metrics["stage"] = current_stage
             metrics["hold_count"] = hold_count
 
@@ -1699,6 +1701,12 @@ def train_ppo(
                       f"{terminal_reason_counts.get('z', 0)}/{terminal_reason_counts.get('tilt', 0)}/"
                       f"{terminal_reason_counts.get('yaw', 0)}/{terminal_reason_counts.get('edge', 0)}/"
                       f"{terminal_reason_counts.get('corridor', 0)} | Miss: {terminal_reason_counts.get('miss', 0)}", flush=True)
+                if "stage3_cohorts" in metrics:
+                    cohorts = metrics["stage3_cohorts"]
+                    print("[Stage3 starts] " + " | ".join(
+                        f"{name}: n={record['episodes']} goal={record['success_rate'] * 100:.0f}% "
+                        f"endX={record['terminal_x']:.2f}m tilt={record['tilt_rate'] * 100:.0f}%"
+                        for name, record in cohorts.items()), flush=True)
 
             # Periodic checkpoint saving (latest model)
             if not dry_run and save_interval > 0 and (iteration % save_interval == 0):
@@ -1805,7 +1813,7 @@ def main():
     parser.add_argument("--delay-joint-vel-obs", action="store_true", help="Apply 1-step Actor-only delay on joint velocity observations")
     parser.add_argument(
         "--stage3-mixed-spawn", action=argparse.BooleanOptionalAction, default=True,
-        help="Mix full-course, stair-approach, and pre-stair Stage 3 training starts",
+        help="Mix full-course, approach, first-riser transfer, and supported-tread Stage 3 starts",
     )
     parser.add_argument("--stage3-flat-retention-prob", type=float, default=0.0,
                         help="Fraction of Stage 3 episodes retaining flat standing and walking (default: 0.0)")

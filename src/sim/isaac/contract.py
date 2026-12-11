@@ -166,7 +166,7 @@ def compute_locomotion_rewards_torch(
     stage3 = torch.as_tensor(curriculum_stairs_active, dtype=torch.bool, device=dev)
     lin_weight = torch.where(stage3, float(w.get("stage3_tracking_lin_vel", 3.0)), float(w.get("tracking_lin_vel", 12.0)))
     ang_weight = torch.where(stage3, float(w.get("stage3_tracking_ang_vel", 1.5)), float(w.get("tracking_ang_vel", 4.0)))
-    lift_weight = torch.where(stage3, float(w.get("stage3_foot_lift_reward", 2.5)), float(w.get("foot_lift_reward", 8.0)))
+    lift_weight = torch.where(stage3, float(w.get("stage3_foot_lift_reward", 8.0)), float(w.get("foot_lift_reward", 8.0)))
     on_stairs = torch.zeros_like(active_walk) if root_x is None else stage3 & (root_x >= float(stair_start_x))
     fwd_reward = torch.where(active_walk, torch.where(vx >= 0.0, 2.0 * torch.minimum(vx, cmd_x + 0.05), 4.0 * vx), -2.0 * (vx - cmd_x).abs())
     r_track_lin = fwd_reward - 0.5 * (vy - cmd_y).square()

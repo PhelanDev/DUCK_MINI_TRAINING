@@ -203,12 +203,11 @@ class MicroDuck8DoFConfig:
             "foot_clearance": 100.0,
             "target_foot_height": 0.022,
             "foot_lift_reward": 8.0,
-            # Stage 3 retains the gait scale of the checkpoint that can climb
-            # 10mm risers. The stronger flat/slalom incentives above remain for
-            # Stages 0-2; applying them to the gauntlet inverted its stair margin.
+            # Keep Stage 3 tracking below the stair-progress margin, while
+            # retaining the clearance incentive needed to learn the 10mm riser.
             "stage3_tracking_lin_vel": 3.0,
             "stage3_tracking_ang_vel": 1.5,
-            "stage3_foot_lift_reward": 2.5,
+            "stage3_foot_lift_reward": 8.0,
             "stage3_stair_flatness_scale": 0.25,
             "stage3_fall_penalty": -30.0,
             "stumble": 1.5,
@@ -790,7 +789,7 @@ def compute_rewards(
                                 weights.get("tracking_lin_vel", 12.0))
     stage3_ang_weight = np.where(stairs_active_mask, weights.get("stage3_tracking_ang_vel", 1.5),
                                 weights.get("tracking_ang_vel", 4.0))
-    stage3_lift_weight = np.where(stairs_active_mask, weights.get("stage3_foot_lift_reward", 2.5),
+    stage3_lift_weight = np.where(stairs_active_mask, weights.get("stage3_foot_lift_reward", 8.0),
                                  weights.get("foot_lift_reward", 8.0))
     stair_flatness_scale = np.float32(1.0)
     if root_x is not None:

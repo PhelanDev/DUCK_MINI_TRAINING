@@ -851,12 +851,14 @@ def test_stage3_mixed_spawns_are_balanced_and_physically_supported():
         np.testing.assert_allclose(starts, positions[:, 0], atol=1e-7)
         full = np.isclose(positions[:, 0], 0.0) & np.isclose(positions[:, 1], 0.0)
         approach = (positions[:, 0] >= 1.38) & (positions[:, 0] <= 1.52)
+        transfer = (positions[:, 0] >= 1.54) & (positions[:, 0] <= 1.58)
         direct = (((positions[:, 0] >= 1.79) & (positions[:, 0] <= 1.83))
                   | ((positions[:, 0] >= 2.01) & (positions[:, 0] <= 2.05)))
         assert 36 <= int(full.sum()) <= 60
-        assert 15 <= int(approach.sum()) <= 33
+        assert 5 <= int(approach.sum()) <= 24
+        assert 5 <= int(transfer.sum()) <= 24
         assert 15 <= int(direct.sum()) <= 33
-        assert int(full.sum() + approach.sum() + direct.sum()) == runner.num_envs
+        assert int(full.sum() + approach.sum() + transfer.sum() + direct.sum()) == runner.num_envs
         assert np.all(positions[~full, 1] >= -0.15)
         assert np.all(positions[~full, 1] <= 0.15)
         np.testing.assert_allclose(positions[~direct, 2], 0.202, atol=1e-7)
