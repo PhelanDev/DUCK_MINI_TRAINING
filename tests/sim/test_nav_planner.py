@@ -480,32 +480,16 @@ def test_stage3_stair_edge_braking_depends_smoothly_on_outward_heading():
 
 
 @pytest.mark.parametrize("side", [-1.0, 1.0])
-@pytest.mark.parametrize("turn, safe_dist", [(0.55, 0.45), (0.275, 0.60)])
-def test_stage3_avoidance_releases_smoothly_across_safe_distance(side, turn, safe_dist):
+@pytest.mark.parametrize("turn, expected", [(0.55, 0.09762832), (0.275, -0.17737168)])
+def test_stage3_lane_uses_the_planned_turn_without_reweighting_clearance(side, turn, expected):
     command = np.array([0.20, 0.0, side * turn], dtype=np.float32)
     position = np.array([1.3416, side * 0.75], dtype=np.float32)
-    clearances = np.unique(np.r_[
-        np.arange(180, 1101) / 1000.0, 0.412432, 0.412433,
-        np.nextafter(safe_dist, 0.0), safe_dist, np.nextafter(safe_dist, np.inf),
-    ])
-    previous = command
-    targets, limited = [], []
-    for clearance in clearances:
+    for clearance in (0.18, 0.412432, 0.45, 0.60, 1.10):
         target = apply_stage3_lane_command(
             command, position, 0.0, 1.70, 0.45, 0.55,
-            fwd_clearance=clearance, safe_dist=safe_dist,
+            fwd_clearance=clearance, lidar_ranges=np.full(5, clearance),
         )
-        previous = slew_limit_stage3_command(target, previous, 0.02)
-        targets.append(side * target[2])
-        limited.append(side * previous[2])
-
-    clear_turn = apply_stage3_lane_command(command, position, 0.0, 1.70, 0.45, 0.55)[2]
-    assert side * clear_turn < 0.0
-    for values in (np.array(targets), np.array(limited)):
-        np.testing.assert_allclose(values[clearances <= safe_dist], turn, atol=1e-7)
-        assert values[-1] == pytest.approx(side * clear_turn)
-        assert np.all(np.diff(values) <= 1e-7)
-        assert np.max(np.abs(np.diff(values))) < 0.01
+        np.testing.assert_allclose(target, [0.20, 0.0, side * expected], atol=1e-7)
 
 
 @pytest.mark.parametrize("side", [-1.0, 1.0])
@@ -612,7 +596,7 @@ def test_continuous_steering_stops_for_raw_blockage_and_releases_smoothly():
 
 
 @pytest.mark.parametrize("side", [-1.0, 1.0])
-def test_stage3_lidar_jitter_keeps_slewing_toward_full_avoidance(side):
+def test_stage3_lidar_jitter_keeps_lane_corrected_avoidance_stable(side):
     planner = LidarWaypointPlanner()
     position = np.array([1.3416, side * 0.75], dtype=np.float32)
     previous = np.zeros(3, dtype=np.float32)
@@ -628,10 +612,8 @@ def test_stage3_lidar_jitter_keeps_slewing_toward_full_avoidance(side):
             command, position, 0.0, 1.70, 0.45, 0.55, lidar_ranges=rays,
         )
         limited = slew_limit_stage3_command(target, previous, 0.02)
-        expected = slew_limit_stage3_command(command, previous, 0.02)
-        assert limited[2] == pytest.approx(expected[2])
+        assert side * limited[2] == pytest.approx(0.09762832, abs=1e-7)
         previous = limited
-    assert side * previous[2] == pytest.approx(0.55)
 
 
 def test_stage3_lane_command_is_rate_limited_near_obstacle_and_stair_approach():

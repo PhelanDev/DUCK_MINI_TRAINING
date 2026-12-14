@@ -1925,7 +1925,7 @@ def test_curriculum_protocol_has_shared_goal_and_horizon(stage, steps):
     from sim.env.terrain_curriculum import stage_goal_xy
 
     protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=stage)
-    assert protocol["version"] == (15 if stage == 3 else 13)
+    assert protocol["version"] == (16 if stage == 3 else 13)
     assert protocol["max_steps"] == steps
     assert protocol["goal_xy"] == list(stage_goal_xy(stage))
     assert protocol["goal_hold_s"] == 1.0 and protocol["strict_goal_selection"] is True
@@ -2014,7 +2014,7 @@ def test_repeated_hold_scores_start_a_new_benchmark_once():
     current = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=3)
     assert current["goal_hold_scoring"] == "completion_lump_sum"
     old = {k: v for k, v in current.items() if k != "goal_hold_scoring"}
-    old["version"] = current["version"] - 1
+    old["version"] = 14  # Last protocol before completion-only hold scoring.
     previous = dict(stage=3, protocol=old, det_distance_x=3.5, det_reward=5000)
     candidate = dict(previous, protocol=current, det_reward=100)
     assert ppo.select_deterministic_candidate(candidate, previous) == (True, "upgraded_curriculum_selection_protocol")
@@ -2061,7 +2061,7 @@ def test_ppo_deterministic_evaluation_horizon_contract():
     assert protocol["version"] == 13
     assert protocol["max_steps"] == 750
     stage3_protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=3)
-    assert stage3_protocol["version"] == 15
+    assert stage3_protocol["version"] == 16
     assert stage3_protocol["foot_flatness_penalty"] == -4.0
     assert stage3_protocol["strict_goal_selection"] is True
     assert stage3_protocol["goal_xy"] == [3.7, 0.0]

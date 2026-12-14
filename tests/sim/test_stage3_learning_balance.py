@@ -444,10 +444,10 @@ def test_stage3_planner_has_no_unforced_yaw_and_keeps_slew_bound():
     assert abs(slewed[2]) <= 0.119001
 
 
-@pytest.mark.parametrize("terrain,version", [("curriculum", 15), ("flat", 7)])
-def test_stage3_protocol_upgrade_never_compares_reward_scales(terrain, version):
+@pytest.mark.parametrize("terrain,version", [("curriculum", 16), ("flat", 7)])
+def test_stage3_protocol_upgrade_never_compares_incompatible_scores(terrain, version):
     protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, terrain, 37, True, stage=3)
-    # The v13 lift gate used the same configurable reward weights.
+    # Stage 3 v15 and v16 share reward weights but use different lane guidance.
     old = dict(protocol, version=version - 1)
     previous = dict(stage=3, protocol=old, det_distance_x=3.8, det_reward=10000, det_success_rate=1)
     candidate = dict(previous, protocol=protocol, det_distance_x=1.6, det_reward=1, det_success_rate=0)

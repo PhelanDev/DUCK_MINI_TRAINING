@@ -51,58 +51,22 @@ def apply_stage3_lane_command(
     safe_dist: float = 0.45, stop_dist: float = 0.18,
     max_range: float = 2.0,
 ) -> np.ndarray:
-    """Center the stair approach while giving nearby obstacle turns priority."""
+    """Steer toward the stair center and slow only when heading out of the lane.
+
+    The planner already accounts for obstacles in ``command``. Keep the optional
+    range arguments for callers that still pass them, without weighting lidar twice.
+    """
     x, y = map(float, np.asarray(pos_xy, dtype=np.float32)[:2])
     cmd = np.asarray(command, dtype=np.float32).copy()
-    clearance = float("inf")
-    if lidar_ranges is not None:
-        ranges = normalize_lidar_ranges(np.asarray(lidar_ranges).ravel()[:5], max_range)
-        if ranges.size:
-            clearance = float(np.min(ranges))
-    if fwd_clearance is not None:
-        forward = normalize_lidar_ranges(np.asarray([fwd_clearance]), max_range)
-        clearance = min(clearance, float(forward[0]))
-    if not np.any(cmd):
-        return cmd
-
-    lane_weight = smoothstep(stair_min_x - 1.00, stair_min_x + 0.10, x)
-    brake_weight = lane_weight * smoothstep(stop_dist, safe_dist, clearance)
+    lane_weight = smoothstep(stair_min_x - 0.80, stair_min_x + 0.10, x)
     dx_entry = max(0.35, stair_min_x + 0.20 - x)
     target_yaw = math.atan2(-y, dx_entry)
     yaw_error = math.atan2(math.sin(target_yaw - yaw), math.cos(target_yaw - yaw))
-    avoidance_wz = float(np.clip(cmd[2], -max_wz, max_wz))
-    lane_wz = float(np.clip(avoidance_wz + lane_weight * yaw_error, -max_wz, max_wz))
-    release_dist = safe_dist + (safe_dist - stop_dist)
-    lane_blend = smoothstep(safe_dist, release_dist, clearance)
-    cmd[2] = avoidance_wz + lane_blend * (lane_wz - avoidance_wz)
+    cmd[2] = np.clip(float(cmd[2]) + lane_weight * yaw_error, -max_wz, max_wz)
 
     edge_ramp = smoothstep(stair_half_w - 0.06, stair_half_w, abs(y))
-    # Project both velocity commands onto the outward world-Y direction. A
-    # slightly inward yaw alone does not guarantee lateral motion is safe.
-    outward_sign = math.copysign(1.0, y) if y else 0.0
-    outward_x = outward_sign * math.sin(yaw)
-    outward_y = outward_sign * math.cos(yaw)
-    lateral_motion = float(cmd[0]) * outward_x + float(cmd[1]) * outward_y
-    lateral_ratio = lateral_motion / max(abs(float(cmd[0])), 1e-4)
-    inward_recovery = smoothstep(0.25, 0.75, -lateral_ratio)
-    # Slow near the edge during approach, even before heading turns outward;
-    # release this extra braking smoothly once motion is firmly inward.
-    approach_brake = 0.65 * brake_weight * (1.0 - inward_recovery)
-    edge_brake = max(float(np.clip(lateral_ratio, 0.0, 1.0)), approach_brake)
-    cmd[0] *= 1.0 - edge_ramp * edge_brake
-    # When braking removes the last forward motion, retain an inward turn if
-    # obstacle steering and the goal bearing nearly cancelled each other.
-    weak_turn = 1.0 - smoothstep(0.0, 0.5 * max_wz, abs(avoidance_wz))
-    recovery = edge_ramp * max(0.0, outward_x) * weak_turn
-    cmd[2] += recovery * (lane_wz - cmd[2])
-    # Removing inward forward motion can expose outward lateral motion. Cap
-    # that drift by projecting the braked command onto the safe velocity plane.
-    outward_excess = max(
-        0.0,
-        float(cmd[0]) * outward_x + float(cmd[1]) * outward_y - max(0.0, lateral_motion),
-    )
-    cmd[0] -= outward_excess * outward_x
-    cmd[1] -= outward_excess * outward_y
+    outward_heading = max(0.0, math.copysign(1.0, y) * math.sin(yaw)) if y else 0.0
+    cmd[0] *= 1.0 - edge_ramp * outward_heading
     return cmd
 
 

@@ -253,11 +253,11 @@ def test_eval_protocol_tracks_rollout_stage_when_eval_is_skipped(monkeypatch, tm
     checkpoint = torch.load(save_path, map_location="cpu", weights_only=False)
     for payload in (result, checkpoint):
         assert payload["metrics"]["evaluation_stage"] == 3
-        assert payload["metrics"]["evaluation_protocol"]["version"] == 15
+        assert payload["metrics"]["evaluation_protocol"]["version"] == 16
         assert payload["metrics"]["evaluation_protocol"]["max_steps"] == ppo.deterministic_eval_horizon(3, "curriculum")
         assert payload["metrics"]["evaluation_protocol"]["goal_xy"] == list(ppo.stage_goal_xy(3))
         assert payload["metrics"]["evaluation_protocol"]["stair_approach_lead_m"] == ppo.STAGE3_STAIR_APPROACH_LEAD_M
-    assert checkpoint["evaluation_protocol"]["version"] == 15
+    assert checkpoint["evaluation_protocol"]["version"] == 16
     assert checkpoint["evaluation_protocol"]["max_steps"] == ppo.deterministic_eval_horizon(3, "curriculum")
     assert checkpoint["evaluation_protocol"]["goal_xy"] == list(ppo.stage_goal_xy(3))
     assert checkpoint["best_selection"] is None

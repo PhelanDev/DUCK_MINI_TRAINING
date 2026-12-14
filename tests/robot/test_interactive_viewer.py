@@ -188,8 +188,8 @@ def test_reset_viewer_nav_state_clears_scanner_and_command_in_place():
 
 @pytest.mark.parametrize("pos,yaw,expected", [
     ((0.5, 0.2), 0.1, [0.25, 0.02, 0.30]),
-    ((1.5, 0.44), 0.6, [0.104012, 0.02, -0.55]),
-    ((1.7, -0.46), -0.6, [0.0875, 0.02, 0.55]),
+    ((1.5, 0.44), 0.6, [0.11929573, 0.02, -0.55]),
+    ((1.7, -0.46), -0.6, [0.10883939, 0.02, 0.55]),
     ((2.0, 0.0), -0.8, [0.25, 0.02, 0.55]),
 ])
 def test_stage3_clear_lane_brakes_for_outward_motion_and_turns_inward(pos, yaw, expected):

@@ -459,8 +459,8 @@ def effective_pillar_refresh_interval(
 def _deterministic_eval_version(terrain_mode: str, stage: int) -> int:
     if terrain_mode != "curriculum":
         return 7
-    # v15 changes Stage 3 goal-hold accounting; v13 records benchmark physics.
-    return 15 if int(stage) == 3 else 13
+    # v16 restores geometry-based lane guidance for Stage 3.
+    return 16 if int(stage) == 3 else 13
 
 
 def deterministic_eval_protocol(
