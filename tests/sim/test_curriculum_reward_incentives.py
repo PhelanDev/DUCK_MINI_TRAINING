@@ -179,7 +179,8 @@ def test_goal_hold_covers_new_walking_reward_scale(stage, cmd_x):
         delta_root_x=np.float32(0.0),
     )
     stand_reward = compute_rewards(**standing)["total_reward"]
-    goal_reward = stand_reward + _DEFAULT_CFG.REWARD_WEIGHTS["goal_hold_reward"]
+    required_hold_steps = round(1.0 / _DEFAULT_CFG.DEFAULT_DT)
+    goal_reward = stand_reward + _DEFAULT_CFG.REWARD_WEIGHTS["goal_hold_reward"] * required_hold_steps
 
     assert _DEFAULT_CFG.REWARD_WEIGHTS["goal_hold_reward"] == 24.0
     assert goal_reward >= max(walking)
@@ -273,7 +274,8 @@ def test_goal_hold_beats_slow_walking_and_completion_beats_missed_timeout(monkey
             assert terms["goal_reached_bonus"] == (pytest.approx(100 / 3) if fast and tick == 49
                                                     else 100 if tick == 49 else 0)
         rewards = np.array(rewards)
-        assert np.all(rewards[:-1, 0] >= rewards[:-1, 1] + 1.0)
+        # Interrupted dwell receives no hold payout; completion cashes out the
+        # accumulated one-second shaping and still beats a timeout walk overall.
         assert rewards[-1, 0] > rewards[-1, 1] + 100
         assert rewards[:, 0].sum() > rewards[:, 1].sum() + 200
         discounted = (rewards * (0.99 ** np.arange(50))[:, None]).sum(axis=0)
@@ -301,7 +303,8 @@ def test_stage_horizon_fits_command_speed_with_hold_and_startup_margin(stage):
 @pytest.mark.parametrize("terrain", ["curriculum", "flat", "stairs", "hurdles"])
 def test_reward_protocol_migrates_once_without_comparing_old_scores(terrain, stage):
     protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, terrain, 37, True, stage=stage)
-    assert protocol["version"] == (11 if terrain == "curriculum" else 6)
+    curriculum_version = 15 if stage == 3 else 13
+    assert protocol["version"] == (curriculum_version if terrain == "curriculum" else 7)
     assert protocol["reward_weights"] == _DEFAULT_CFG.REWARD_WEIGHTS
     old_protocol = {k: v for k, v in protocol.items() if k != "reward_weights"}
     old_protocol["version"] -= 1
@@ -357,5 +360,5 @@ def test_resume_migrates_v8_best_to_new_reward_protocol(monkeypatch, tmp_path):
     best = torch.load(best_path, weights_only=False)
     latest = torch.load(options["save_path"], weights_only=False)
     assert best["iterations"] == 2 and best["best_selection"]["det_reward"] == 1.0
-    assert best["evaluation_protocol"]["version"] == 11
+    assert best["evaluation_protocol"]["version"] == 13
     assert best["best_selection"]["protocol"] == latest["best_selection"]["protocol"] == latest["evaluation_protocol"]

@@ -12,6 +12,37 @@ RAY_ANGLES_RAD: np.ndarray = np.array(
 _MAX_BIN_DELTA_RAD = math.radians(37.5)
 
 
+def rangefinder_world_hit_kwargs(
+    range_m: float,
+    max_range_m: float,
+    site_position: np.ndarray,
+    site_rotation: np.ndarray,
+    fallback_world_angle: float,
+) -> dict:
+    """Return shared scanner metadata for a MuJoCo rangefinder site reading."""
+    position = np.asarray(site_position, dtype=np.float64).reshape(-1)
+    if position.size < 3:
+        raise ValueError("rangefinder site position must have at least three coordinates")
+    rotation = np.asarray(site_rotation, dtype=np.float64).reshape(3, 3)
+    direction = rotation[:, 2]
+    horizontal = math.hypot(float(direction[0]), float(direction[1]))
+    world_angle = (
+        math.atan2(float(direction[1]), float(direction[0]))
+        if horizontal > 1e-6 else float(fallback_world_angle)
+    )
+    distance = float(range_m)
+    hit_world_xy = (
+        (position[:3] + distance * direction)[:2]
+        if math.isfinite(distance) and 0.0 <= distance < float(max_range_m)
+        else None
+    )
+    return {
+        "hit_world_xy": hit_world_xy,
+        "ray_origin_xy": position[:2],
+        "ray_world_angle": world_angle,
+    }
+
+
 class ActiveHeadScanner:
     """Projects a 1D brow ToF reading into a 5-sector horizontal memory buffer."""
 

@@ -38,6 +38,37 @@ def _set_d1_pose(runner):
     return data
 
 
+def test_stage3_viewer_tof_projection_and_braking_match_runner(stage3_runner):
+    from tools.robot import interactive_viewer as viewer
+
+    runner = stage3_runner
+    data = _set_d1_pose(runner)
+    data.qpos[0] = 1.036
+    mujoco.mj_forward(runner.model, data)
+    ctx = viewer._init_viewer_nav_context(runner.model, None, True, stage=3)
+    ctx["last_stage3_cmd"][:] = runner.last_stage3_commands[0] = [0.2, 0, 0]
+    yaw = float(quat_to_yaw(data.qpos[3:7]))
+    now = 0.0
+    viewer_cmd, _, _ = viewer._step_viewer_nav(runner.model, data, ctx, now, (0.2, 0, 0))
+    tof = extract_filtered_head_tof_range(
+        runner.model, data, lidar_max=runner.cfg.LIDAR_MAX_RANGE,
+        site_id=runner.head_tof_site_id, sensor_adr=runner.head_tof_sensor_adr,
+    )
+    runner.update_nav_commands(env_indices=[0])
+    np.testing.assert_array_equal(ctx["scanner"]._ranges, runner.head_scanners[0]._ranges)
+    assert ctx["scanner"]._timestamps == runner.head_scanners[0]._timestamps
+    for viewer_hit, runner_hit in zip(ctx["scanner"]._world_hits, runner.head_scanners[0]._world_hits):
+        if viewer_hit is None:
+            assert runner_hit is None
+        else:
+            np.testing.assert_allclose(viewer_hit, runner_hit, atol=1e-10)
+    np.testing.assert_array_equal(
+        ctx["scanner"].get_virtual_rays(now, data.qpos[:2], yaw),
+        runner.head_scanners[0].get_virtual_rays(now, data.qpos[:2], yaw),
+    )
+    np.testing.assert_allclose(viewer_cmd, runner.commands[0], atol=1e-7)
+
+
 def test_stage3_seed123_d1_hit_matches_mujoco_pillar_surface(stage3_runner):
     runner = stage3_runner
     data = _set_d1_pose(runner)

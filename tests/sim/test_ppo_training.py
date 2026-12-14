@@ -1697,8 +1697,8 @@ def test_get_privileged_obs_vectorized_subsets_and_eval_runner_reuse(tmp_path):
         )
         assert isinstance(det_dist_x, float) and math.isfinite(det_dist_x)
         assert isinstance(det_rew, float) and math.isfinite(det_rew)
-        assert eval_r.curriculum_stage == 1
-        assert eval_r.stand_still is True
+        assert eval_r.curriculum_stage == 0
+        assert eval_r.stand_still is False
         # Verify eval_r was NOT closed by evaluate_deterministic_rollout
         reset_obs = eval_r.reset()
         assert reset_obs is not None
@@ -1920,18 +1920,19 @@ def test_train_ppo_defaults_to_stairs_and_forwards_delay_to_eval_runner(monkeypa
 
 
 @pytest.mark.parametrize("stage,steps", [(0, 750), (1, 900), (2, 1200), (3, 1200)])
-def test_curriculum_v9_protocol_has_shared_goal_and_horizon(stage, steps):
+def test_curriculum_protocol_has_shared_goal_and_horizon(stage, steps):
     import tools.train.train_ppo as ppo
     from sim.env.terrain_curriculum import stage_goal_xy
 
     protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=stage)
-    assert protocol["version"] == 11 and protocol["max_steps"] == steps
+    assert protocol["version"] == (15 if stage == 3 else 13)
+    assert protocol["max_steps"] == steps
     assert protocol["goal_xy"] == list(stage_goal_xy(stage))
     assert protocol["goal_hold_s"] == 1.0 and protocol["strict_goal_selection"] is True
     assert protocol["foot_flatness_penalty"] == -4.0
     assert ppo.deterministic_eval_horizon(stage, "curriculum") == steps
     flat = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "flat", 37, True, stage=stage)
-    assert flat["version"] == 6 and flat["max_steps"] == 500
+    assert flat["version"] == 7 and flat["max_steps"] == 500
     assert "goal_xy" not in flat and "strict_goal_selection" not in flat
 
 
@@ -1968,6 +1969,61 @@ def test_v7_selection_requires_success_before_reward_ranking(stage):
     assert ppo.select_deterministic_candidate(candidate, previous)[0]
 
 
+@pytest.mark.parametrize("stage", [0, 3])
+def test_warmup_matches_actor_and_critic_to_scored_command(monkeypatch, tmp_path, stage):
+    import tools.train.train_ppo as ppo
+
+    samples = []
+    original_action = ppo.ActorCritic.get_action_and_value
+
+    def record_action(model, obs, *args, **kwargs):
+        if kwargs.get("return_pre_tanh"):
+            samples.append((obs[:, 6:9].cpu().numpy().copy(), kwargs["critic_obs"][:, 6:9].cpu().numpy().copy()))
+        return original_action(model, obs, *args, **kwargs)
+
+    class CheckCommands(ppo.ParallelSimRunner):
+        def reset(self, *args, **kwargs):
+            obs = super().reset(*args, **kwargs)
+            if stage == 3:
+                self.commands[1] = 0.0  # Planner braking outside the goal.
+            else:
+                self.commands[:, 0] = [0.25, 0.0]
+            obs[:, 6:9] = self.commands
+            return obs
+
+        def step_arrays(self, actions):
+            if len(samples) == 1:
+                expected = 0.0298 if stage == 3 else 0.15 + 0.35 / 15
+                np.testing.assert_allclose(self.commands[:, 0], [expected, 0.0], atol=1e-6)
+            for observed in samples[-1]:
+                np.testing.assert_array_equal(observed, self.commands)
+            return super().step_arrays(actions)
+
+    monkeypatch.setattr(ppo, "ParallelSimRunner", CheckCommands)
+    monkeypatch.setattr(ppo.RunningMeanStd, "normalize", lambda self, raw: raw.copy())
+    monkeypatch.setattr(ppo.ActorCritic, "get_action_and_value", record_action)
+    ppo.train_ppo(num_envs=2, rollout_steps=1, max_iterations=2, dry_run=True, start_stage=stage,
+                  stage3_mixed_spawn=False, stage3_subcurriculum=False, device="cpu", verbose=False,
+                  save_path=tmp_path / "check_commands.pt")
+    assert len(samples) == 2
+
+
+def test_repeated_hold_scores_start_a_new_benchmark_once():
+    from tools.train import train_ppo as ppo
+
+    current = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=3)
+    assert current["goal_hold_scoring"] == "completion_lump_sum"
+    old = {k: v for k, v in current.items() if k != "goal_hold_scoring"}
+    old["version"] = current["version"] - 1
+    previous = dict(stage=3, protocol=old, det_distance_x=3.5, det_reward=5000)
+    candidate = dict(previous, protocol=current, det_reward=100)
+    assert ppo.select_deterministic_candidate(candidate, previous) == (True, "upgraded_curriculum_selection_protocol")
+    assert not ppo.select_deterministic_candidate(previous, candidate)[0]
+    assert not ppo.select_deterministic_candidate(candidate, candidate)[0]
+    old["max_action_delay"] += 1
+    assert not ppo.select_deterministic_candidate(candidate, previous)[0]
+
+
 def test_training_velocity_warmup_preserves_goal_hold_across_rollouts(monkeypatch, tmp_path):
     import mujoco
     import tools.train.train_ppo as ppo
@@ -2002,10 +2058,10 @@ def test_ppo_deterministic_evaluation_horizon_contract():
     import tools.train.train_ppo as ppo
 
     protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True)
-    assert protocol["version"] == 11
+    assert protocol["version"] == 13
     assert protocol["max_steps"] == 750
     stage3_protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=3)
-    assert stage3_protocol["version"] == 11
+    assert stage3_protocol["version"] == 15
     assert stage3_protocol["foot_flatness_penalty"] == -4.0
     assert stage3_protocol["strict_goal_selection"] is True
     assert stage3_protocol["goal_xy"] == [3.7, 0.0]
@@ -2049,7 +2105,7 @@ def test_deterministic_protocol_pillar_settings_are_stage3_only(terrain, stage):
     if terrain == "curriculum" and stage == 3:
         assert randomized == dict(nominal, randomize_pillars=True, pillar_density=0.8, pillar_jitter=0.04)
     else:
-        assert nominal["version"] == (11 if terrain == "curriculum" else 6)
+        assert nominal["version"] == (13 if terrain == "curriculum" else 7)
         assert nominal["max_steps"] == ppo.stage_max_episode_steps(stage, terrain)
         assert randomized == nominal
 
@@ -2420,6 +2476,307 @@ def test_stage3_deterministic_eval_default_extends_reused_runner_timeout(monkeyp
         runner.close()
 
 
+@pytest.mark.parametrize("live_delay,eval_delay", [(2, 0), (0, 3)])
+def test_borrowed_stage3_eval_uses_requested_delay_and_restores_queue(monkeypatch, live_delay, eval_delay):
+    from tools.train import train_ppo as ppo
+
+    runner = ppo.ParallelSimRunner(num_envs=1, num_threads=1, stage=3, terrain_mode="curriculum",
+                                   max_action_delay_steps=live_delay)
+    try:
+        queue = runner.action_delay_buffer
+        queue.fill(.125)
+        original_delay = runner.env_action_delay.copy()
+        observed = []
+        step = runner.step_arrays
+
+        def sample(actions):
+            observed.append((runner.max_action_delay_steps, runner.action_delay_buffer.shape[1],
+                             int(runner.env_action_delay[0])))
+            return step(actions)
+
+        monkeypatch.setattr(runner, 'step_arrays', sample)
+        kwargs = dict(model=ppo.ActorCritic(runner.obs_dim, runner.action_dim, hidden_dim=32),
+                      obs_rms=ppo.RunningMeanStd(runner.obs_dim), model_path=runner.model_path,
+                      stage=3, max_steps=8, num_episodes=1, seeds=[2], max_action_delay=eval_delay)
+        expected = ppo.evaluate_deterministic_rollout(**kwargs)
+        result = ppo.evaluate_deterministic_rollout(**kwargs, eval_runner=runner)
+        assert observed == [(eval_delay, eval_delay + 1, eval_delay)] * 8
+        np.testing.assert_allclose(result, expected, atol=1e-6)
+        assert runner.max_action_delay_steps == live_delay and runner.action_delay_buffer is queue
+        np.testing.assert_array_equal(queue, .125)
+        np.testing.assert_array_equal(runner.env_action_delay, original_delay)
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize('change', ['decimation', 'planner', 'terrain_mode', 'model_path', 'embed_phase_clock'])
+def test_borrowed_stage3_eval_rejects_incompatible_benchmark(change):
+    from tools.train import train_ppo as ppo
+
+    runner = ppo.ParallelSimRunner(num_envs=1, num_threads=1, stage=3, terrain_mode='curriculum',
+                                   decimation=5 if change == 'decimation' else 10)
+    try:
+        if change == 'planner':
+            runner.nav_planner.cfg.max_vx = 0.05
+        elif change == 'terrain_mode':
+            runner.terrain_mode = 'flat'
+        elif change == 'model_path':
+            runner.model_path = runner.model_path.with_name('different.xml')
+        elif change == 'embed_phase_clock':
+            runner.embed_phase_clock = False
+        with pytest.raises(ValueError, match='control_dt|planner|terrain_mode|model_path|embed_phase_clock'):
+            ppo.evaluate_deterministic_rollout(
+                ppo.ActorCritic(runner.obs_dim, runner.action_dim, hidden_dim=32),
+                ppo.RunningMeanStd(runner.obs_dim), ppo.DEFAULT_MODEL_PATH, stage=3,
+                max_steps=1, num_episodes=1, eval_runner=runner,
+            )
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("stage", [2, 3])
+def test_borrowed_eval_isolates_training_physics_sensors_and_reward_config(stage):
+    from tools.train import train_ppo as ppo
+
+    cfg = ppo.MicroDuck8DoFConfig()
+    cfg.REWARD_WEIGHTS["tracking_lin_vel"] = 1000.0
+    options = dict(walk_min_z=0.30, kp=20, kd=0.5, encoder_bias_rad=0.01, imu_mount_max_rad=0.02,
+                   delay_joint_vel_obs=True, enable_auto_recovery=True, allow_teleport_assist=True,
+                   enable_limp_fall=True, enable_battery_sag=True, enable_head_ema_penalty=True)
+    runner = ppo.ParallelSimRunner(num_envs=1, stage=stage, terrain_mode="curriculum", cfg=cfg,
+                                   randomize_pillars=True, pillar_density=0.65, **options)
+    try:
+        original = runner.model.geom_pos.copy()
+        kwargs = dict(model=ppo.ActorCritic(37, 8, hidden_dim=32), obs_rms=ppo.RunningMeanStd(37),
+                      model_path=runner.model_path, stage=stage, max_steps=12, num_episodes=2, return_details=True)
+        fresh = ppo.evaluate_deterministic_rollout(**kwargs)
+        borrowed = ppo.evaluate_deterministic_rollout(**kwargs, eval_runner=runner)
+        np.testing.assert_allclose(borrowed[:2], fresh[:2], atol=1e-6)
+        assert borrowed[2] == fresh[2]
+        assert runner.cfg is cfg and runner.randomize_pillars_enabled
+        assert all(getattr(runner, k) == value for k, value in options.items())
+        np.testing.assert_array_equal(runner.model.geom_pos, original)
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("stair_step_h", [0.004, 0.006])
+@pytest.mark.parametrize("fail_during_eval", [False, True])
+def test_stage3_deterministic_eval_restores_borrowed_terrain(
+    monkeypatch, stair_step_h, fail_during_eval,
+):
+    import tools.train.train_ppo as ppo
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    model_path = ppo.DEFAULT_MODEL_PATH
+    runner = ParallelSimRunner(
+        model_path=str(model_path), num_envs=1, num_threads=1, stage=3,
+        terrain_mode="curriculum", stair_step_h=stair_step_h,
+    )
+    try:
+        stair_geom = runner.model.geom("stair_step_1")
+        runner.model.geom("pillar_l3_left").pos[1] += 0.02
+        runner.model.geom("arena_goal_pad").size[0] += 0.01
+        original_geom_pos = runner.model.geom_pos.copy()
+        original_geom_size = runner.model.geom_size.copy()
+        assert stair_geom.pos[2] + stair_geom.size[2] == pytest.approx(stair_step_h)
+        benchmark_heights = []
+        step_arrays = runner.step_arrays
+
+        def record_terrain(actions):
+            benchmark_heights.append((stair_geom.pos[2] + stair_geom.size[2], runner.stair_step_h))
+            if fail_during_eval and len(benchmark_heights) == 2:
+                raise RuntimeError("evaluation step failed")
+            return step_arrays(actions)
+
+        monkeypatch.setattr(runner, "step_arrays", record_terrain)
+        policy = ppo.ActorCritic(obs_dim=runner.obs_dim, action_dim=runner.action_dim, hidden_dim=32)
+        obs_rms = ppo.RunningMeanStd(shape=runner.obs_dim)
+        eval_kwargs = dict(
+            model=policy, obs_rms=obs_rms, model_path=model_path, stage=3,
+            eval_runner=runner, max_steps=1, num_episodes=2, seeds=[1, 0], randomize_pillars=True,
+        )
+        if fail_during_eval:
+            with pytest.raises(RuntimeError, match="evaluation step failed"):
+                ppo.evaluate_deterministic_rollout(**eval_kwargs)
+        else:
+            assert np.isfinite(ppo.evaluate_deterministic_rollout(**eval_kwargs)).all()
+
+        assert runner.stair_step_h == stair_step_h
+        np.testing.assert_array_equal(runner.model.geom_pos, original_geom_pos)
+        np.testing.assert_array_equal(runner.model.geom_size, original_geom_size)
+        assert [height for height, _ in benchmark_heights] == pytest.approx([0.010, 0.010])
+        assert [override for _, override in benchmark_heights] == [None, None]
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("fail_during_eval", [False, True])
+def test_deterministic_eval_restores_reused_runner_cohorts_dynamics_and_data(
+    monkeypatch, fail_during_eval,
+):
+    import mujoco
+    import tools.train.train_ppo as ppo
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(
+        model_path=str(ppo.DEFAULT_MODEL_PATH), num_envs=1, num_threads=1,
+        stage=3, terrain_mode="curriculum", friction_range=(0.7, 0.8),
+    )
+
+    def snapshot_data(data):
+        values = {}
+        for name in dir(data):
+            if name.startswith("_"):
+                continue
+            value = getattr(data, name)
+            if isinstance(value, np.ndarray):
+                values[name] = value.copy()
+            elif isinstance(value, (bool, int, float, np.integer, np.floating)):
+                values[name] = value
+        return values
+
+    try:
+        for name, records in runner.completed_stage3_cohorts.items():
+            records.append({"cohort": name, "success": False})
+        cohort_map = runner.completed_stage3_cohorts
+        cohort_refs = dict(cohort_map)
+        cohort_snapshot = {
+            name: [dict(record) for record in records]
+            for name, records in cohort_map.items()
+        }
+
+        floor_gid = runner.floor_gid
+        runner.friction_range = (0.63, 0.63)
+        runner.model.geom_friction[floor_gid, 0] = 0.63
+        mujoco.mj_setConst(runner.model, runner._dynamics_data)
+        dynamics_arrays = ("geom_friction", "body_mass", "body_inertia", "body_ipos")
+        dynamics_snapshot = {
+            name: getattr(runner.model, name).copy() for name in dynamics_arrays
+        }
+        geometry_snapshot = {
+            name: getattr(runner.model, name).copy()
+            for name in ("geom_pos", "geom_size")
+        }
+        data_objects = list(runner.datas) + [runner._dynamics_data]
+        data_snapshot = [snapshot_data(data) for data in data_objects]
+
+        step_arrays = runner.step_arrays
+
+        def step_then_maybe_raise(actions):
+            result = step_arrays(actions)
+            assert runner.curriculum_stage == 2
+            assert all(not records for records in runner.completed_stage3_cohorts.values())
+            assert runner.model.geom_friction[floor_gid, 0] == pytest.approx(1.2)
+            assert not np.array_equal(runner.datas[0].qpos, data_snapshot[0]["qpos"])
+            if fail_during_eval:
+                raise RuntimeError("evaluation step failed")
+            return result
+
+        monkeypatch.setattr(runner, "step_arrays", step_then_maybe_raise)
+        model = ppo.ActorCritic(obs_dim=runner.obs_dim, action_dim=runner.action_dim, hidden_dim=32)
+        obs_rms = ppo.RunningMeanStd(shape=runner.obs_dim)
+        kwargs = dict(
+            model=model, obs_rms=obs_rms, model_path=ppo.DEFAULT_MODEL_PATH,
+            stage=2, terrain_mode="curriculum", eval_runner=runner,
+            max_steps=1, num_episodes=1, commands=[0.22], seeds=[1],
+        )
+        if fail_during_eval:
+            with pytest.raises(RuntimeError, match="evaluation step failed"):
+                ppo.evaluate_deterministic_rollout(**kwargs)
+        else:
+            assert np.isfinite(ppo.evaluate_deterministic_rollout(**kwargs)).all()
+
+        assert runner.completed_stage3_cohorts is cohort_map
+        assert set(runner.completed_stage3_cohorts) == set(cohort_snapshot)
+        for name, records in cohort_refs.items():
+            assert runner.completed_stage3_cohorts[name] is records
+            assert list(records) == cohort_snapshot[name]
+        for name, expected in dynamics_snapshot.items():
+            np.testing.assert_array_equal(getattr(runner.model, name), expected)
+        for name, expected in geometry_snapshot.items():
+            np.testing.assert_array_equal(getattr(runner.model, name), expected)
+        assert runner.curriculum_stage == 3
+        assert runner.friction_range == (0.63, 0.63)
+        for data, expected in zip(data_objects, data_snapshot):
+            actual = snapshot_data(data)
+            assert actual.keys() == expected.keys()
+            for name, value in expected.items():
+                if isinstance(value, np.ndarray):
+                    np.testing.assert_array_equal(actual[name], value, err_msg=name)
+                else:
+                    assert actual[name] == value, name
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize("height,retention", [(0.004, 1.0), (0.006, 0.0)])
+@pytest.mark.parametrize("fail", [False, True])
+def test_borrowed_stage3_eval_starts_full_course_and_resumes_the_next_step(
+    monkeypatch, height, retention, fail,
+):
+    from tools.train import train_ppo as ppo
+
+    options = dict(num_envs=1, num_threads=1, stage=3, terrain_mode="curriculum",
+                   stair_step_h=height, max_action_delay_steps=2, enable_auto_recovery=True,
+                   enable_limp_fall=True, enable_head_ema_penalty=True, randomize_pillars=True)
+    runner, control = (ppo.ParallelSimRunner(**options) for _ in range(2))
+    try:
+        action = np.full((1, 8), 0.1, np.float32)
+        for sim in (runner, control):
+            for _ in range(3):
+                assert not sim.step_arrays(action)[2][0]
+            sim.stage3_mixed_spawn = True
+            sim.stage3_flat_retention_prob = retention
+            sim.completed_ep_lens.append(27)
+            sim.completed_stage3_cohorts["full"].append(
+                dict(distance_x=3.7, terminal_x=3.7, success=True, tilt=False, terminal_reason="goal")
+            )
+        live_cohorts = runner.completed_stage3_cohorts
+        commands = runner.commands
+        scanner = runner.head_scanners[0]
+        original_step = runner.step_arrays
+        starts = []
+
+        def benchmark_step(actions):
+            starts.append((runner.datas[0].qpos[0], bool(runner.ep_goal_task[0])))
+            result = original_step(actions)
+            assert result[2][0]
+            assert len(runner.completed_stage3_cohorts["full"]) == len(starts)
+            if fail:
+                raise RuntimeError("interrupted evaluation")
+            return result
+
+        monkeypatch.setattr(runner, "step_arrays", benchmark_step)
+        kwargs = dict(model=ppo.ActorCritic(runner.obs_dim, runner.action_dim, hidden_dim=32),
+                      obs_rms=ppo.RunningMeanStd(runner.obs_dim), model_path=runner.model_path,
+                      stage=3, eval_runner=runner, max_steps=1, num_episodes=3, randomize_pillars=True)
+        if fail:
+            with pytest.raises(RuntimeError, match="interrupted evaluation"):
+                ppo.evaluate_deterministic_rollout(**kwargs)
+        else:
+            ppo.evaluate_deterministic_rollout(**kwargs)
+        assert starts == [(0.0, True)] * (1 if fail else 3)
+        assert runner.stage3_mixed_spawn and runner.stage3_flat_retention_prob == retention
+        assert runner.commands is commands and runner.head_scanners[0] is scanner
+        assert runner.completed_ep_lens == control.completed_ep_lens
+        assert runner.completed_stage3_cohorts is live_cohorts
+        assert runner.completed_stage3_cohorts == control.completed_stage3_cohorts
+        for name, expected in vars(control).items():
+            if isinstance(expected, np.ndarray):
+                np.testing.assert_array_equal(getattr(runner, name), expected, err_msg=name)
+        actual = original_step(action)
+        expected = control.step_arrays(action)
+        for a, b in zip(actual[:3], expected[:3]):
+            np.testing.assert_allclose(a, b, atol=1e-7)
+        assert actual[3]["invalid_displacement_count"] == expected[3]["invalid_displacement_count"] == 0
+        assert actual[3]["delta_root_x_mean"] == pytest.approx(expected[3]["delta_root_x_mean"])
+        assert actual[3]["reward_components"] == pytest.approx(expected[3]["reward_components"])
+    finally:
+        runner.close()
+        control.close()
+
+
 def test_cli_can_disable_stage3_mixed_spawns(monkeypatch):
     import tools.train.train_ppo as ppo
 
@@ -2441,7 +2798,7 @@ def test_deterministic_rollout_keeps_stage1_guided_commands_closed_loop():
 
     class DriftingRunner(ParallelSimRunner):
         def __init__(self):
-            super().__init__(num_envs=1, stage=1, terrain_mode="curriculum", decimation=1, num_threads=1)
+            super().__init__(num_envs=1, stage=1, terrain_mode="curriculum", decimation=10, num_threads=1)
             self.guidance_commands = []
             self._drift_step = 0
 
@@ -2570,7 +2927,7 @@ def test_ppo_rollout_logs_accumulated_terminal_reasons(monkeypatch, tmp_path, ca
             multiplier = self.steps_seen % 2 + 1
             info["terminal_reason_counts"] = {
                 "z": multiplier, "tilt": 2 * multiplier, "yaw": 3 * multiplier,
-                "edge": 4 * multiplier, "corridor": 5 * multiplier,
+                "edge": 4 * multiplier, "corridor": 5 * multiplier, "stall": 6 * multiplier,
             }
             self.steps_seen += 1
             return obs, rewards, dones, info
@@ -2585,5 +2942,150 @@ def test_ppo_rollout_logs_accumulated_terminal_reasons(monkeypatch, tmp_path, ca
     lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[Iteration ")]
     assert len(lines) == 2
     assert all("| Succ: 62% | Fail(z/t/y/e/c): 3/6/9/12/15" in line for line in lines)
+    assert all("| Stall: 18" in line for line in lines)
 
 
+def test_ppo_checkpoint_preserves_stage3_cohort_stall_stats(monkeypatch, tmp_path, capsys):
+    import tools.train.train_ppo as ppo
+
+    original_runner = ppo.ParallelSimRunner
+
+    class DiagnosticRunner(original_runner):
+        def step_arrays(self, actions):
+            result = super().step_arrays(actions)
+            records = self.completed_stage3_cohorts["transfer"]
+            records.extend(
+                dict(distance_x=0.4, terminal_x=2.5, episode_length=steps,
+                     success=False, tilt=False, terminal_reason=reason)
+                for steps, reason in ((150, "stall"), (1200, "timeout"))
+            )
+            return result
+
+    monkeypatch.setattr(ppo, "ParallelSimRunner", DiagnosticRunner)
+    save_path = tmp_path / "cohorts_ppo.pt"
+    result = ppo.train_ppo(start_stage=3, num_envs=1, rollout_steps=1, max_iterations=1,
+                           dry_run=True, device="cpu", verbose=True, save_path=save_path)
+    checkpoint = torch.load(save_path, map_location="cpu", weights_only=False)
+    stats = checkpoint["metrics"]["stage3_cohort_stats"]
+    assert stats == result["metrics"]["stage3_cohort_stats"]
+    assert stats["transfer"]["episodes"] == 2
+    assert stats["transfer"]["episode_length"] == 675
+    assert stats["transfer"]["stall_rate"] == 0.5
+    assert stats["transfer"]["terminal_reason_counts"]["stall"] == 1
+    assert stats["transfer"]["terminal_reason_counts"]["timeout"] == 1
+    assert stats["tread_step1"]["terminal_reason_counts"]["stall"] == 0
+    transfer_log = capsys.readouterr().out.split("transfer: n=2", 1)[1].split(" | ", 1)[0]
+    assert "stall=50%" in transfer_log
+
+
+@pytest.mark.parametrize("posture_mode_name", ["SIT", "LIE"])
+def test_borrowed_eval_normalizes_posture_mode_and_custom_nav_goal(posture_mode_name):
+    from sim.env.env_config import LocomotionMode
+    from tools.train import train_ppo as ppo
+
+    torch.manual_seed(11)
+    posture_mode = getattr(LocomotionMode, posture_mode_name)
+    clean_runner = ppo.ParallelSimRunner(
+        num_envs=1,
+        num_threads=1,
+        stage=3,
+        terrain_mode="curriculum",
+        friction_range=(1.2, 1.2),
+        randomize_pillars=False,
+        nav_goal_xy=None,
+    )
+    borrowed = ppo.ParallelSimRunner(
+        num_envs=1,
+        num_threads=1,
+        stage=3,
+        terrain_mode="curriculum",
+        friction_range=(0.7, 0.7),
+        randomize_pillars=True,
+        nav_goal_xy=(3.7, 0.6),
+        zero_cmd_prob=0.5,
+        turn_in_place_prob=0.5,
+        posture_ramp_s=0.5,
+    )
+    try:
+        model = ppo.ActorCritic(clean_runner.obs_dim, clean_runner.action_dim, hidden_dim=32)
+        obs_rms = ppo.RunningMeanStd(clean_runner.obs_dim)
+
+        clean_x, clean_rew, clean_details = ppo.evaluate_deterministic_rollout(
+            model=model,
+            obs_rms=obs_rms,
+            model_path=clean_runner.model_path,
+            stage=3,
+            terrain_mode="curriculum",
+            max_steps=15,
+            num_episodes=2,
+            commands=[0.18, 0.18],
+            seeds=[0, 1],
+            eval_runner=clean_runner,
+            return_details=True,
+        )
+
+        borrowed.set_cmd_modes(posture_mode)
+        borrowed.posture_blend[:] = 0.4
+        borrowed_cmds_ref = borrowed.cmd_modes
+        borrowed_blend_ref = borrowed.posture_blend
+        orig_modes = borrowed.cmd_modes.copy()
+        orig_blend = borrowed.posture_blend.copy()
+        orig_goal = borrowed.nav_goal_xy
+
+        det_x, det_rew, det_details = ppo.evaluate_deterministic_rollout(
+            model=model,
+            obs_rms=obs_rms,
+            model_path=borrowed.model_path,
+            stage=3,
+            terrain_mode="curriculum",
+            max_steps=15,
+            num_episodes=2,
+            commands=[0.18, 0.18],
+            seeds=[0, 1],
+            eval_runner=borrowed,
+            return_details=True,
+        )
+
+        assert det_x == pytest.approx(clean_x, abs=1e-6)
+        assert det_rew == pytest.approx(clean_rew, abs=1e-6)
+        assert det_details == clean_details
+
+        assert borrowed.cmd_modes is borrowed_cmds_ref
+        assert borrowed.posture_blend is borrowed_blend_ref
+        np.testing.assert_array_equal(borrowed.cmd_modes, orig_modes)
+        np.testing.assert_array_equal(borrowed.posture_blend, orig_blend)
+        assert borrowed._custom_nav_goal is True
+        assert borrowed.nav_goal_xy == orig_goal == (3.7, 0.6)
+        assert borrowed.zero_cmd_prob == 0.5
+        assert borrowed.turn_in_place_prob == 0.5
+
+        def raise_actor(_obs):
+            raise RuntimeError("boom")
+
+        model.forward_actor = raise_actor
+        with pytest.raises(RuntimeError, match="boom"):
+            ppo.evaluate_deterministic_rollout(
+                model=model,
+                obs_rms=obs_rms,
+                model_path=borrowed.model_path,
+                stage=3,
+                terrain_mode="curriculum",
+                max_steps=15,
+                num_episodes=2,
+                commands=[0.18, 0.18],
+                seeds=[0, 1],
+                eval_runner=borrowed,
+                return_details=True,
+            )
+
+        assert borrowed.cmd_modes is borrowed_cmds_ref
+        assert borrowed.posture_blend is borrowed_blend_ref
+        np.testing.assert_array_equal(borrowed.cmd_modes, orig_modes)
+        np.testing.assert_array_equal(borrowed.posture_blend, orig_blend)
+        assert borrowed._custom_nav_goal is True
+        assert borrowed.nav_goal_xy == orig_goal == (3.7, 0.6)
+        assert borrowed.zero_cmd_prob == 0.5
+        assert borrowed.turn_in_place_prob == 0.5
+    finally:
+        clean_runner.close()
+        borrowed.close()

@@ -6,7 +6,9 @@ foot contacts, and 5-ray LiDAR rangefinders) and 8-DOF joint position actuation.
 """
 
 from pathlib import Path
+from collections import deque
 import argparse
+import copy
 import inspect
 import math
 import os
@@ -26,7 +28,8 @@ SRC_ROOT = Path(__file__).resolve().parents[2]
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from sim.env.env_config import MicroDuck8DoFConfig, _DEFAULT_CFG
+from sim.behaviors.nav_planner import NavPlannerConfig
+from sim.env.env_config import LocomotionMode, MicroDuck8DoFConfig, _DEFAULT_CFG
 from sim.env.policy_contract import validate_model_identity
 from sim.env.run_parallel_sim import ParallelSimRunner, resolve_v2_model_path
 from sim.env.symmetry import compute_actor_symmetry_loss, mirror_critic_obs, mirror_obs
@@ -46,6 +49,32 @@ from sim.env.terrain_curriculum import (
 
 DEFAULT_MODEL_PATH = MODEL_PATH
 DEFAULT_SAVE_PATH = REPO_ROOT / "models" / "checkpoints" / f"{CHECKPOINT_PREFIX}_ppo.pt"
+STAGE3_SUBCURRICULUM_HEIGHTS = (0.004, 0.006, 0.008, 0.010)
+
+
+def next_stage3_subcurriculum_height(
+    height: float, cohorts: Dict[str, Dict[str, float]],
+) -> float:
+    """Advance one riser level using completed attempts at the current height.
+
+    Transfer and each tread independently need at least 50 attempts and strictly
+    more than 60% success at 4mm, or 70% thereafter. The final increase also
+    requires at least 50 full-course attempts with more than 70% success.
+    """
+    level = STAGE3_SUBCURRICULUM_HEIGHTS.index(height)
+    if level == len(STAGE3_SUBCURRICULUM_HEIGHTS) - 1:
+        return height
+    threshold = 0.60 if level == 0 else 0.70
+    required = ("transfer", "tread_step1", "tread_step2")
+    if level == 2:
+        required += ("full",)
+    for name in required:
+        record = cohorts.get(name, {})
+        min_success = 0.70 if name == "full" else threshold
+        if not (record.get("episodes", 0) >= 50
+                and min_success < record.get("success_rate", 0.0) <= 1.0):
+            return height
+    return STAGE3_SUBCURRICULUM_HEIGHTS[level + 1]
 
 
 class RunningMeanStd:
@@ -90,10 +119,17 @@ class RunningMeanStd:
         if batch_size == 0:
             return
         x_flat = x.reshape(batch_size, *self.shape)
+        if x_flat.ndim > 1:
+            finite_mask = np.all(np.isfinite(x_flat), axis=tuple(range(1, x_flat.ndim)))
+            x_flat = x_flat[finite_mask]
+        else:
+            x_flat = x_flat[np.isfinite(x_flat)]
+        if x_flat.shape[0] == 0:
+            return
 
         batch_mean = np.mean(x_flat, axis=0)
         batch_var = np.var(x_flat, axis=0)
-        batch_count = float(batch_size)
+        batch_count = float(x_flat.shape[0])
 
         new_count = self.count + batch_count
         delta = batch_mean - self.mean
@@ -420,6 +456,13 @@ def effective_pillar_refresh_interval(
     return int(requested)
 
 
+def _deterministic_eval_version(terrain_mode: str, stage: int) -> int:
+    if terrain_mode != "curriculum":
+        return 7
+    # v15 changes Stage 3 goal-hold accounting; v13 records benchmark physics.
+    return 15 if int(stage) == 3 else 13
+
+
 def deterministic_eval_protocol(
     model_path, terrain_mode, obs_dim, squash_actions, max_action_delay: int = 0, stage: int = 0,
     randomize_pillars: bool = False, pillar_density: float = 1.0, pillar_jitter: float = 0.06,
@@ -428,10 +471,25 @@ def deterministic_eval_protocol(
     path = Path(model_path).resolve()
     stage3 = terrain_mode == "curriculum" and int(stage) == 3
     protocol = {
-        "version": 11 if terrain_mode == "curriculum" else 6,
+        "version": _deterministic_eval_version(terrain_mode, stage),
         "commands": [0.18, 0.22, 0.25], "seeds": [0, 1, 2],
         "friction": 1.2, "max_steps": deterministic_eval_horizon(stage, terrain_mode),
         "control_dt": 0.02,
+        "benchmark_parameters": {
+            "kp": float(_DEFAULT_CFG.KP), "kd": float(_DEFAULT_CFG.KD), "walk_min_z": 0.140,
+            "torque_limit": float(_DEFAULT_CFG.TORQUE_LIMIT),
+            "max_velocity": float(_DEFAULT_CFG.MAX_VELOCITY),
+            "hardware_variant_randomization": bool(_DEFAULT_CFG.RANDOMIZE_HARDWARE_VARIANTS),
+            "torso_mass_randomization_kg": float(_DEFAULT_CFG.TORSO_MASS_RANDOMIZATION_KG),
+            "torso_com_randomization_m": float(_DEFAULT_CFG.TORSO_COM_RANDOMIZATION_M),
+            "enable_auto_recovery": False, "allow_teleport_assist": False,
+            "enable_limp_fall": False, "enable_battery_sag": False,
+            "encoder_bias_rad": 0.0, "imu_mount_max_rad": 0.0,
+            "delay_joint_vel_obs": False, "posture_ramp_s": 0.0,
+            "encode_posture_commands": False, "multiplicative_posture_reward": False,
+            "enable_head_ema_penalty": False, "action_over_limit_threshold": None,
+            "embed_phase_clock": True,
+        },
         "model_path": path.relative_to(REPO_ROOT).as_posix() if path.is_relative_to(REPO_ROOT) else str(path),
         "terrain_mode": terrain_mode, "obs_dim": obs_dim,
         "squash_actions": bool(squash_actions), "mode": "walk",
@@ -443,6 +501,7 @@ def deterministic_eval_protocol(
         protocol["foot_flatness_penalty"] = float(_DEFAULT_CFG.REWARD_WEIGHTS["foot_flatness_penalty"])
         if stage3:
             protocol["stair_approach_lead_m"] = STAGE3_STAIR_APPROACH_LEAD_M
+            protocol["goal_hold_scoring"] = "completion_lump_sum"
         if stage3 and randomize_pillars:
             protocol.update(randomize_pillars=True, pillar_density=float(pillar_density),
                             pillar_jitter=float(pillar_jitter))
@@ -477,7 +536,12 @@ def select_deterministic_candidate(candidate, previous):
         curriculum = new_protocol.get("terrain_mode") == "curriculum"
         old_version = old_protocol.get("version", 0)
         new_version = new_protocol.get("version", 0)
+        target_version = _deterministic_eval_version(new_protocol.get("terrain_mode"), candidate["stage"])
         migration_fields = {"version", "reward_weights"}
+        if old_version < new_version:
+            migration_fields.add("benchmark_parameters")
+        if curriculum and candidate["stage"] == 3 and old_version < new_version:
+            migration_fields.add("goal_hold_scoring")
         if curriculum and old_version < 10:
             migration_fields.add("stair_approach_lead_m")
         if curriculum and old_version < 7:
@@ -487,8 +551,7 @@ def select_deterministic_candidate(candidate, previous):
         old_comparable = {k: v for k, v in old_protocol.items() if k not in migration_fields}
         new_comparable = {k: v for k, v in new_protocol.items() if k not in migration_fields}
         if not (
-            ((curriculum and old_version < 11 == new_version)
-             or (not curriculum and old_version < 6 == new_version))
+            old_version < new_version == target_version
             and old_protocol.get("max_steps") in ((500, 750, 900, 1200) if curriculum else (500,))
             and old_comparable == new_comparable
         ):
@@ -530,6 +593,8 @@ def evaluate_deterministic_rollout(
     """Mean displacement and step reward, optionally with survival and goal success rates."""
     if num_episodes < 1 or max_steps < 1:
         raise ValueError("Evaluation requires positive episode and step counts")
+    if max_action_delay < 0 or int(max_action_delay) != max_action_delay:
+        raise ValueError("max_action_delay must be a nonnegative integer")
     if terrain_mode == "curriculum" and max_steps == 500:
         max_steps = deterministic_eval_horizon(stage, terrain_mode)
     commands = list(commands) if commands is not None else (
@@ -549,36 +614,152 @@ def evaluate_deterministic_rollout(
     )
     if runner.num_envs != 1:
         raise ValueError("Deterministic evaluation requires a dedicated single-env runner")
-    if hasattr(runner, "max_episode_steps"):
-        runner.max_episode_steps = max_steps
-    prior_rng = runner.rng
-    prior_friction = runner.friction_range
     manage_pillars = (stage == 3 and terrain_mode == "curriculum"
                       and hasattr(runner, "randomize_pillars_enabled"))
-    prior_pillar_settings = {
-        name: getattr(runner, name) for name in
-        ("randomize_pillars_enabled", "pillar_density", "pillar_jitter_xy")
-        if manage_pillars
+    prior_settings = {
+        name: getattr(runner, name)
+        for name in (
+            "rng", "friction_range", "stand_still", "max_episode_steps", "max_action_delay_steps",
+            "curriculum_stage", "stair_step_h", "_custom_nav_goal", "nav_goal_xy",
+            "zero_cmd_prob", "turn_in_place_prob", "cmd_modes", "posture_blend",
+            "stair_min_x", "stair_max_x", "stair_end_x", "stair_half_w",
+            "randomize_pillars_enabled", "pillar_density", "pillar_jitter_xy",
+            "stage3_mixed_spawn", "stage3_flat_retention_prob",
+            "cfg", "kp", "kd", "walk_min_z", "enable_auto_recovery", "allow_teleport_assist",
+            "enable_limp_fall", "limp_kp_scale", "enable_battery_sag", "encoder_bias_rad",
+            "imu_mount_max_rad", "delay_joint_vel_obs", "posture_ramp_s", "encode_posture_commands",
+            "multiplicative_posture_reward", "enable_head_ema_penalty", "action_over_limit_threshold",
+            "use_nav_planner",
+        )
+        if not owns_runner and hasattr(runner, name)
     }
+    runner_model = getattr(runner, "model", None)
+    prior_geometry = []
+    prior_dynamics = []
+    prior_data = []
+    eval_buffers = {}
+    if not owns_runner and runner_model is not None:
+        if getattr(runner, "terrain_mode", terrain_mode) != terrain_mode:
+            raise ValueError("Evaluation runner terrain_mode does not match the requested benchmark")
+        runner_path = getattr(runner, "model_path", None)
+        if runner_path is not None and Path(runner_path).resolve() != resolve_v2_model_path(model_path):
+            raise ValueError("Evaluation runner model_path does not match the requested benchmark")
+        if not math.isclose(float(getattr(runner, "control_dt", float("nan"))), 0.02):
+            raise ValueError("Evaluation requires control_dt=0.02")
+        if not bool(getattr(runner, "embed_phase_clock", True)):
+            raise ValueError("Evaluation requires embed_phase_clock=True (standard phase-clock observation schema)")
+        if (getattr(runner, "obs_dim", model.obs_dim) != model.obs_dim
+                or getattr(runner, "action_dim", model.action_dim) != model.action_dim
+                or obs_rms.mean.shape != (model.obs_dim,)):
+            raise ValueError("Evaluation runner observation/action schema does not match the policy")
+        if (terrain_mode == "curriculum" and getattr(runner, "nav_planner", None) is not None
+                and runner.nav_planner.cfg != NavPlannerConfig.curriculum()):
+            raise ValueError("Evaluation requires the standard curriculum planner")
+        if terrain_mode == "curriculum" and stage == 3 and getattr(runner, "nav_planner", None) is None:
+            raise ValueError("Stage 3 evaluation requires the standard curriculum planner")
+        # Swap in isolated episode state. Restoring the original references also
+        # preserves external views of live arrays, histories and controllers.
+        for name, value in vars(runner).items():
+            if name == "action_delay_buffer":
+                eval_buffers[name] = np.zeros((1, int(max_action_delay) + 1, runner.action_dim), dtype=value.dtype)
+            elif isinstance(value, np.ndarray):
+                eval_buffers[name] = value.copy()
+            elif isinstance(value, deque):
+                eval_buffers[name] = deque(maxlen=value.maxlen)
+            elif name in ("head_scanners", "fall_predictors", "recovery_controllers"):
+                eval_buffers[name] = copy.deepcopy(value)
+            elif name == "completed_stage3_cohorts":
+                eval_buffers[name] = {key: deque(maxlen=window.maxlen) for key, window in value.items()}
+        prior_settings.update((name, getattr(runner, name)) for name in eval_buffers)
+        for name in ("geom_pos", "geom_size"):
+            geometry = getattr(runner_model, name, None)
+            if geometry is not None:
+                prior_geometry.append((geometry, geometry.copy()))
+        for name in ("geom_friction", "body_mass", "body_inertia", "body_ipos"):
+            dynamics = getattr(runner_model, name, None)
+            if dynamics is not None:
+                prior_dynamics.append((dynamics, dynamics.copy()))
+        import mujoco
+        runner_data = list(getattr(runner, "datas", ()))
+        dynamics_data = getattr(runner, "_dynamics_data", None)
+        if dynamics_data is not None:
+            runner_data.append(dynamics_data)
+        seen_data = set()
+        for data in runner_data:
+            if isinstance(data, mujoco.MjData) and id(data) not in seen_data:
+                snapshot = mujoco.MjData(runner_model)
+                mujoco.mj_copyData(snapshot, runner_model, data)
+                prior_data.append((data, snapshot))
+                seen_data.add(id(data))
     was_training = model.training
     model.eval()
     try:
+        for name, value in eval_buffers.items():
+            setattr(runner, name, value)
+        if "action_delay_buffer" in eval_buffers:
+            runner.max_action_delay_steps = int(max_action_delay)
+        if hasattr(runner, "zero_cmd_prob"):
+            runner.zero_cmd_prob = 0.0
+        if hasattr(runner, "turn_in_place_prob"):
+            runner.turn_in_place_prob = 0.0
+        if hasattr(runner, "cmd_modes"):
+            runner.cmd_modes = np.full_like(runner.cmd_modes, int(LocomotionMode.WALK))
+        if hasattr(runner, "posture_blend"):
+            runner.posture_blend = np.zeros_like(runner.posture_blend)
+        if runner_model is not None:
+            runner.cfg = copy.deepcopy(_DEFAULT_CFG)
+            runner.kp = float(_DEFAULT_CFG.KP)
+            runner.kd = float(_DEFAULT_CFG.KD)
+            runner.walk_min_z = 0.140
+            for name, value in {
+                "enable_auto_recovery": False, "allow_teleport_assist": False,
+                "enable_limp_fall": False, "limp_kp_scale": 0.25,
+                "enable_battery_sag": False, "encoder_bias_rad": 0.0,
+                "imu_mount_max_rad": 0.0, "delay_joint_vel_obs": False,
+                "posture_ramp_s": 0.0, "encode_posture_commands": False,
+                "multiplicative_posture_reward": False, "enable_head_ema_penalty": False,
+                "action_over_limit_threshold": None, "use_nav_planner": False,
+            }.items():
+                if hasattr(runner, name):
+                    setattr(runner, name, value)
+        if hasattr(runner, "_custom_nav_goal"):
+            runner._custom_nav_goal = False
+        if hasattr(runner, "nav_goal_xy"):
+            runner.nav_goal_xy = stage_goal_xy(stage) if terrain_mode == "curriculum" else (2.0, 0.0)
+        if terrain_mode == "curriculum" and stage == 3:
+            if hasattr(runner, "stage3_mixed_spawn"):
+                runner.stage3_mixed_spawn = False
+            if hasattr(runner, "stage3_flat_retention_prob"):
+                runner.stage3_flat_retention_prob = 0.0
         if runner.curriculum_stage != stage:
             runner.set_stage(stage)
+        if hasattr(runner, "max_episode_steps"):
+            runner.max_episode_steps = max_steps
+        if manage_pillars and hasattr(runner, "stair_step_h"):
+            runner.stair_step_h = None
         runner.stand_still = bool(stand_still)
         runner.friction_range = (1.2, 1.2)
         distances, episode_rewards, survivals, successes = [], [], [], []
         for command, seed in zip(commands, seeds):
             runner.rng = np.random.default_rng(seed)
-            if manage_pillars:
-                runner.randomize_pillars_enabled = bool(randomize_pillars and seed != 0)
+            if hasattr(runner, "randomize_pillars_enabled"):
+                runner.randomize_pillars_enabled = bool(manage_pillars and randomize_pillars and seed != 0)
+            if hasattr(runner, "pillar_density"):
                 runner.pillar_density = float(pillar_density)
                 runner.pillar_jitter_xy = float(pillar_jitter)
-                if not runner.randomize_pillars_enabled:
-                    apply_stage(runner.model, stage)
-                    if hasattr(runner, "_dynamics_data"):
-                        import mujoco
-                        mujoco.mj_setConst(runner.model, runner._dynamics_data)
+            if runner_model is not None:
+                if terrain_mode == "stairs":
+                    apply_stair_stage(runner.model, stage)
+                else:
+                    apply_stage(runner.model, stage if terrain_mode != "flat" else 0)
+                if hasattr(runner, "_dynamics_data"):
+                    import mujoco
+                    mujoco.mj_setConst(runner.model, runner._dynamics_data)
+            if manage_pillars:
+                apply_stage(runner.model, stage)
+                if hasattr(runner, "_dynamics_data"):
+                    import mujoco
+                    mujoco.mj_setConst(runner.model, runner._dynamics_data)
             obs_raw = runner.reset()
             nav_active = callable(getattr(runner, "_nav_active", None)) and bool(runner._nav_active())
             guided_curriculum = (not stand_still) and (not nav_active) and (getattr(runner, "terrain_mode", "") == "curriculum") and hasattr(runner, "ep_guided_straight")
@@ -631,16 +812,17 @@ def evaluate_deterministic_rollout(
                               "det_success_rate": float(np.mean(successes))})
         return result
     finally:
-        runner.rng = prior_rng
-        runner.friction_range = prior_friction
         model.train(was_training)
-        if manage_pillars:
-            for name, value in prior_pillar_settings.items():
-                setattr(runner, name, value)
-            apply_stage(runner.model, stage)
-            if hasattr(runner, "_dynamics_data"):
-                import mujoco
-                mujoco.mj_setConst(runner.model, runner._dynamics_data)
+        for name, value in prior_settings.items():
+            setattr(runner, name, value)
+        for geometry, original_values in prior_geometry:
+            geometry[:] = original_values
+        for dynamics, original_values in prior_dynamics:
+            dynamics[:] = original_values
+        if (prior_geometry or prior_dynamics) and hasattr(runner, "_dynamics_data"):
+            mujoco.mj_setConst(runner.model, runner._dynamics_data)
+        for data, snapshot in prior_data:
+            mujoco.mj_copyData(data, runner.model, snapshot)
         if owns_runner:
             runner.close()
 
@@ -769,11 +951,14 @@ def train_ppo(
     snapshot_interval: int = 0,
     pillar_refresh_interval: int = 20,
     stage3_flat_retention_prob: float = 0.0,
+    stage3_subcurriculum: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Execute PPO training pipeline using ParallelSimRunner."""
     model_path = resolve_v2_model_path(model_path)
     if not 0.0 <= float(stage3_flat_retention_prob) <= 1.0:
         raise ValueError("stage3_flat_retention_prob must be in [0.0, 1.0]")
+    if stage3_subcurriculum and (not stage3_mixed_spawn or stage3_flat_retention_prob >= 1.0):
+        raise ValueError("Stage 3 subcurriculum requires stage3_mixed_spawn=True and stage3_flat_retention_prob < 1.0")
     if int(snapshot_interval) < 0:
         raise ValueError("snapshot_interval must be >= 0")
     if int(pillar_refresh_interval) < 1:
@@ -802,6 +987,7 @@ def train_ppo(
 
     current_stage = int(start_stage)
     hold_count = 0
+    stage3_stair_height = STAGE3_SUBCURRICULUM_HEIGHTS[0]
 
     if max_iterations is None:
         max_iterations = 1 if dry_run else 100
@@ -834,6 +1020,38 @@ def train_ppo(
         source_path = Path(load_checkpoint).resolve()
         if source_path in (save_path, latest_save_path, best_save_path):
             raise ValueError("Transfer requires new output paths; do not overwrite the source checkpoint")
+
+    # Resolve resume metadata before constructing the runner, whose constructor
+    # resets its starts. Omission inherits the saved opt-in or active height;
+    # explicit opt-out must never silently replace that height with the default stairs.
+    ckpt_to_load = None
+    if load_checkpoint is not None:
+        ckpt_to_load = Path(load_checkpoint).resolve()
+    elif resume and save_path.exists():
+        ckpt_to_load = save_path
+    resume_ckpt = None
+    if resume and ckpt_to_load is not None and ckpt_to_load.exists():
+        resume_ckpt = torch.load(str(ckpt_to_load), map_location=dev, weights_only=False)
+        if not isinstance(resume_ckpt, dict):
+            raise ValueError("V2 checkpoint model identity metadata is required")
+        validate_model_identity(resume_ckpt, MODEL_NAME)
+        restored_height = resume_ckpt.get("stage3_stair_height")
+        if restored_height is not None:
+            if restored_height not in STAGE3_SUBCURRICULUM_HEIGHTS:
+                raise ValueError("Checkpoint stage3_stair_height is not a sub-curriculum level")
+            if stage3_subcurriculum is False:
+                if restored_height != STAGES[3].stair_step_h:
+                    raise ValueError("--no-stage3-subcurriculum would discard the active checkpoint stage3_stair_height")
+            else:
+                stage3_subcurriculum = True
+                stage3_stair_height = float(restored_height)
+        elif stage3_subcurriculum is None:
+            # Earlier stages have no active height but still carry the opt-in.
+            stage3_subcurriculum = bool(resume_ckpt.get("stage3_subcurriculum", False))
+        current_stage = max(current_stage, int(resume_ckpt.get("stage", current_stage)))
+    stage3_subcurriculum = bool(stage3_subcurriculum)
+    if stage3_subcurriculum and (not stage3_mixed_spawn or stage3_flat_retention_prob >= 1.0):
+        raise ValueError("Stage 3 subcurriculum requires stage3_mixed_spawn=True and stage3_flat_retention_prob < 1.0")
 
     # Validate every existing output before any write, archiving pre-schema checkpoints on fresh runs.
     allow_legacy_archive = (not resume and load_checkpoint is None)
@@ -883,6 +1101,8 @@ def train_ppo(
         max_episode_steps=stage_max_episode_steps(current_stage, terrain_mode),
         stage3_mixed_spawn=stage3_mixed_spawn,
         stage3_flat_retention_prob=stage3_flat_retention_prob,
+        stair_step_h=(stage3_stair_height if stage3_subcurriculum
+                      and terrain_mode == "curriculum" and current_stage == 3 else None),
         stand_still=stand_first,
         friction_range=(friction_min, friction_max),
         randomize_pillars=randomize_pillars,
@@ -927,14 +1147,21 @@ def train_ppo(
     use_sym = float(symmetry_coef) > 0.0
 
     def update_rms_pair(raw_obs: np.ndarray, raw_critic: np.ndarray) -> None:
+        obs_arr = np.asarray(raw_obs, dtype=np.float32)
+        crit_arr = np.asarray(raw_critic, dtype=np.float32)
+        valid_rows = np.all(np.isfinite(obs_arr), axis=-1) & np.all(np.isfinite(crit_arr), axis=-1)
+        if not np.any(valid_rows):
+            return
+        obs_arr = obs_arr[valid_rows]
+        crit_arr = crit_arr[valid_rows]
         if use_sym and obs_dim in (37, 42):
-            obs_rms.update(np.concatenate([raw_obs, mirror_obs(raw_obs)], axis=0))
+            obs_rms.update(np.concatenate([obs_arr, mirror_obs(obs_arr)], axis=0))
         else:
-            obs_rms.update(raw_obs)
+            obs_rms.update(obs_arr)
         if use_sym and critic_obs_dim in (48, 53):
-            critic_obs_rms.update(np.concatenate([raw_critic, mirror_critic_obs(raw_critic)], axis=0))
+            critic_obs_rms.update(np.concatenate([crit_arr, mirror_critic_obs(crit_arr)], axis=0))
         else:
-            critic_obs_rms.update(raw_critic)
+            critic_obs_rms.update(crit_arr)
 
     def get_runner_critic_obs(raw_obs=None, env_indices=None):
         if hasattr(runner, "get_privileged_obs"):
@@ -943,6 +1170,19 @@ def train_ppo(
             return raw_obs if env_indices is None else raw_obs[env_indices]
         obs_list = [runner._extract_obs(i) for i in (range(runner.num_envs) if env_indices is None else env_indices)]
         return np.array(obs_list, dtype=np.float32)
+
+    def reset_training_envs():
+        if not (stage3_subcurriculum and terrain_mode == "curriculum" and current_stage == 3):
+            return runner.reset()
+        # Pillar randomization reapplies the stage layout. Preserve the selected
+        # risers before resetting robots, including support-height tread starts.
+        stair_z = runner.model.geom_pos[runner.terrain_gids, 2].copy()
+        runner.randomize_stage_pillars()
+        if not np.array_equal(runner.model.geom_pos[runner.terrain_gids, 2], stair_z):
+            import mujoco
+            runner.model.geom_pos[runner.terrain_gids, 2] = stair_z
+            mujoco.mj_setConst(runner.model, runner._dynamics_data)
+        return runner.reset(env_ids=range(runner.num_envs))
 
     current_lr = float(learning_rate)
     eff_entropy_end = (
@@ -953,19 +1193,14 @@ def train_ppo(
     optimizer = optim.Adam(model.parameters(), lr=current_lr, eps=1e-5)
 
     # Resume from checkpoint if requested or exists
-    ckpt_to_load = None
-    if load_checkpoint is not None:
-        ckpt_to_load = Path(load_checkpoint).resolve()
-    elif resume and save_path.exists():
-        ckpt_to_load = save_path
-
     transfer_loaded = False
     optimizer_loaded = False
     loaded_iters = 0
     total_timesteps = 0
     if ckpt_to_load is not None:
         if ckpt_to_load.exists():
-            ckpt = torch.load(str(ckpt_to_load), map_location=dev, weights_only=False)
+            ckpt = (resume_ckpt if resume_ckpt is not None else
+                    torch.load(str(ckpt_to_load), map_location=dev, weights_only=False))
             try:
                 if not isinstance(ckpt, dict):
                     raise ValueError("V2 checkpoint model identity metadata is required")
@@ -1165,8 +1400,13 @@ def train_ppo(
     dones_buffer = torch.zeros((rollout_steps, num_envs), dtype=torch.float32, device=dev)
     values_buffer = torch.zeros((rollout_steps, num_envs), dtype=torch.float32, device=dev)
 
+    # Height changes use the runner's stage API to clear completed cohort and
+    # episode statistics before the synchronized reset creates new starts.
+    if stage3_subcurriculum and terrain_mode == "curriculum" and current_stage == 3:
+        runner.set_stage(current_stage, stair_step_h=stage3_stair_height)
+
     # Initial state
-    current_obs_raw = runner.reset()
+    current_obs_raw = reset_training_envs()
     current_critic_raw = get_runner_critic_obs(raw_obs=current_obs_raw)
     update_rms_pair(current_obs_raw, current_critic_raw)
     current_obs = torch.as_tensor(obs_rms.normalize(current_obs_raw), dtype=torch.float32, device=dev)
@@ -1191,6 +1431,16 @@ def train_ppo(
         "entropy_coef": float(entropy_coef),
         "action_std_mean": initial_action_std,
     }
+    if stage3_subcurriculum and terrain_mode == "curriculum" and current_stage == 3:
+        metrics["stage3_stair_height"] = stage3_stair_height
+
+    def refresh_stage3_cohorts():
+        # Publish both views of the same episode window together, including
+        # immediately after a stage or riser-height change clears the window.
+        metrics.update(
+            stage3_cohorts=runner.get_stage3_cohort_metrics(),
+            stage3_cohort_stats=runner.get_stage3_cohort_stats(),
+        )
 
     eval_protocol = deterministic_eval_protocol(
         sim_model_path, terrain_mode, obs_dim, model.squash_actions,
@@ -1208,6 +1458,10 @@ def train_ppo(
             "model_path": str(MODEL_PATH), "model_name": MODEL_NAME,
             "iterations": iteration, "learning_rate": current_lr, "stage": stage,
             "terrain_mode": terrain_mode, "total_timesteps": total_timesteps,
+            # Persist the opt-in even before Stage 3 activates a stair height.
+            "stage3_subcurriculum": bool(stage3_subcurriculum),
+            "stage3_stair_height": (stage3_stair_height if stage3_subcurriculum
+                                    and terrain_mode == "curriculum" and stage == 3 else None),
             "elapsed_seconds": time.perf_counter() - start_time, "metrics": dict(metrics),
             "evaluation_protocol": dict(eval_protocol), "best_selection": selection,
             "best_stage": selection["stage"] if selection else stage,
@@ -1237,7 +1491,7 @@ def train_ppo(
             prior_refresh_interval = refresh_interval
             if (iteration > start_iteration and (iteration - start_iteration) % refresh_interval == 0
                     and randomize_pillars and runner._has_active_obstacles()):
-                current_obs_raw = runner.reset()
+                current_obs_raw = reset_training_envs()
                 current_critic_raw = get_runner_critic_obs(raw_obs=current_obs_raw)
                 update_rms_pair(current_obs_raw, current_critic_raw)
                 current_obs = torch.as_tensor(obs_rms.normalize(current_obs_raw), dtype=torch.float32, device=dev)
@@ -1256,9 +1510,27 @@ def train_ppo(
             if not stand_first and not transfer_loaded and iteration <= 15:
                 max_cmd_vx = 0.15 + 0.35 * (iteration / 15.0)
                 walk_mask = ~getattr(runner, "in_goal_zone", np.zeros(num_envs, dtype=bool))
-                if zero_cmd_prob > 0.0 or turn_in_place_prob > 0.0:
-                    walk_mask &= runner.commands[:, 0] > 0.0
+                walk_mask &= runner.commands[:, 0] > 0.0
+                walk_mask &= (getattr(runner, "cmd_modes", np.zeros(num_envs))
+                              == int(LocomotionMode.WALK))
+                walk_mask &= ~getattr(runner, "ep_flat_retention", np.zeros(num_envs, dtype=bool))
+                nav_active = callable(getattr(runner, "_nav_active", None)) and bool(runner._nav_active())
+                if nav_active:
+                    walk_mask[:] = False
+                old_commands = runner.commands.copy()
                 runner.commands[walk_mask, 0] = np.clip(runner.commands[walk_mask, 0], 0.08, max_cmd_vx)
+                if not np.array_equal(old_commands, runner.commands):
+                    # The command is part of both actor and critic observations. Rebuild both
+                    # before sampling an action so the transition is internally consistent.
+                    current_obs_raw = runner.get_observations()
+                    current_critic_raw = get_runner_critic_obs(raw_obs=current_obs_raw)
+                    update_rms_pair(current_obs_raw, current_critic_raw)
+                    current_obs = torch.as_tensor(
+                        obs_rms.normalize(current_obs_raw), dtype=torch.float32, device=dev
+                    )
+                    current_critic_obs = torch.as_tensor(
+                        critic_obs_rms.normalize(current_critic_raw), dtype=torch.float32, device=dev
+                    )
 
             # ------------------------------------------------------------------
             # Phase 1: Rollout Collection
@@ -1536,8 +1808,12 @@ def train_ppo(
             metrics["mean_heel_rate"] = float(mean_heel_rate)
             metrics["success_rate"] = float(cohort_success_rate)
             metrics["terminal_reason_counts"] = dict(terminal_reason_counts)
-            if terrain_mode == "curriculum" and current_stage == 3 and hasattr(runner, "get_stage3_cohort_metrics"):
-                metrics["stage3_cohorts"] = runner.get_stage3_cohort_metrics()
+            metrics["rollout_stair_height"] = None
+            if terrain_mode == "curriculum" and rollout_stage == 3:
+                metrics["rollout_stair_height"] = (
+                    stage3_stair_height if stage3_subcurriculum else STAGES[3].stair_step_h
+                )
+                refresh_stage3_cohorts()
             metrics["stage"] = current_stage
             metrics["hold_count"] = hold_count
 
@@ -1545,6 +1821,16 @@ def train_ppo(
             metrics["action_mean_abs"], metrics["action_noise_delta"], metrics["action_saturation_frac"] = (
                 action_stats / rollout_steps).tolist()
             metrics["reward_components"] = {k: v / rollout_steps for k, v in component_totals.items()}
+            eval_protocol = deterministic_eval_protocol(
+                sim_model_path,
+                terrain_mode,
+                obs_dim,
+                model.squash_actions,
+                max_action_delay=max_action_delay,
+                stage=rollout_stage,
+                randomize_pillars=randomize_pillars,
+                pillar_density=pillar_density, pillar_jitter=pillar_jitter,
+            )
             metrics["evaluation_stage"] = rollout_stage
             metrics["evaluation_iteration"] = iteration
             metrics["evaluation_mode"] = "stand" if rollout_standing else "walk"
@@ -1557,17 +1843,6 @@ def train_ppo(
             if not dry_run and not rollout_standing and not allow_best_eval:
                 metrics["best_rejection_reason"] = "transfer_warmup"
             if not dry_run and not rollout_standing and allow_best_eval:
-                eval_protocol = deterministic_eval_protocol(
-                    sim_model_path,
-                    terrain_mode,
-                    obs_dim,
-                    model.squash_actions,
-                    max_action_delay=max_action_delay,
-                    stage=rollout_stage,
-                    randomize_pillars=randomize_pillars,
-                    pillar_density=pillar_density, pillar_jitter=pillar_jitter,
-                )
-                metrics["evaluation_protocol"] = dict(eval_protocol)
                 if eval_runner is None:
                     eval_runner = ParallelSimRunner(
                         model_path=str(sim_model_path), num_envs=1, decimation=10,
@@ -1663,9 +1938,15 @@ def train_ppo(
                             torch.exp(torch.clamp(model.log_std, model.min_log_std, model.max_log_std)).mean().item()
                         )
                 current_stage = new_stage
-                runner.set_stage(current_stage)
+                if stage3_subcurriculum and terrain_mode == "curriculum" and current_stage == 3:
+                    runner.set_stage(current_stage, stair_step_h=stage3_stair_height)
+                    metrics["stage3_stair_height"] = stage3_stair_height
+                else:
+                    runner.set_stage(current_stage)
                 runner.max_episode_steps = stage_max_episode_steps(current_stage, terrain_mode)
-                current_obs_raw = runner.reset()
+                current_obs_raw = reset_training_envs()
+                if terrain_mode == "curriculum" and current_stage == 3:
+                    refresh_stage3_cohorts()
                 current_critic_raw = get_runner_critic_obs(raw_obs=current_obs_raw)
                 update_rms_pair(current_obs_raw, current_critic_raw)
                 current_obs = torch.as_tensor(obs_rms.normalize(current_obs_raw), dtype=torch.float32, device=dev)
@@ -1675,6 +1956,23 @@ def train_ppo(
                         print(f"[Curriculum] Advanced to Stair Stage {current_stage}: {STAIR_STAGES[current_stage].description}")
                     else:
                         print(f"[Curriculum] Advanced to Stage {current_stage}: {STAGES[current_stage].description}")
+            elif stage3_subcurriculum and terrain_mode == "curriculum" and current_stage == 3:
+                next_height = next_stage3_subcurriculum_height(
+                    stage3_stair_height, metrics.get("stage3_cohorts", {}),
+                )
+                if next_height != stage3_stair_height:
+                    stage3_stair_height = next_height
+                    hold_count = 0
+                    runner.set_stage(current_stage, stair_step_h=stage3_stair_height)
+                    current_obs_raw = reset_training_envs()
+                    current_critic_raw = get_runner_critic_obs(raw_obs=current_obs_raw)
+                    update_rms_pair(current_obs_raw, current_critic_raw)
+                    current_obs = torch.as_tensor(obs_rms.normalize(current_obs_raw), dtype=torch.float32, device=dev)
+                    current_critic_obs = torch.as_tensor(critic_obs_rms.normalize(current_critic_raw), dtype=torch.float32, device=dev)
+                    refresh_stage3_cohorts()
+                    if verbose:
+                        print(f"[Stage3] Advanced stair height to {stage3_stair_height * 1000:.0f}mm; reset all starts.")
+                metrics["stage3_stair_height"] = stage3_stair_height
 
             # Evaluate stationary standing curriculum progression
             if stand_first and getattr(runner, "stand_still", False):
@@ -1700,12 +1998,16 @@ def train_ppo(
                       f"{det_suffix} | Succ: {cohort_success_rate * 100:.0f}% | Fail(z/t/y/e/c): "
                       f"{terminal_reason_counts.get('z', 0)}/{terminal_reason_counts.get('tilt', 0)}/"
                       f"{terminal_reason_counts.get('yaw', 0)}/{terminal_reason_counts.get('edge', 0)}/"
-                      f"{terminal_reason_counts.get('corridor', 0)} | Miss: {terminal_reason_counts.get('miss', 0)}", flush=True)
+                      f"{terminal_reason_counts.get('corridor', 0)} | Miss: {terminal_reason_counts.get('miss', 0)}"
+                      f" | Stall: {terminal_reason_counts.get('stall', 0)}", flush=True)
                 if "stage3_cohorts" in metrics:
                     cohorts = metrics["stage3_cohorts"]
+                    cohort_stats = metrics.get("stage3_cohort_stats", {})
                     print("[Stage3 starts] " + " | ".join(
                         f"{name}: n={record['episodes']} goal={record['success_rate'] * 100:.0f}% "
                         f"endX={record['terminal_x']:.2f}m tilt={record['tilt_rate'] * 100:.0f}%"
+                        + (f" stall={cohort_stats[name]['stall_rate'] * 100:.0f}%"
+                           if record["episodes"] and name in cohort_stats else "")
                         for name, record in cohorts.items()), flush=True)
 
             # Periodic checkpoint saving (latest model)
@@ -1817,6 +2119,10 @@ def main():
     )
     parser.add_argument("--stage3-flat-retention-prob", type=float, default=0.0,
                         help="Fraction of Stage 3 episodes retaining flat standing and walking (default: 0.0)")
+    parser.add_argument(
+        "--stage3-subcurriculum", action=argparse.BooleanOptionalAction, default=None,
+        help="Train Stage 3 stairs at 4/6/8/10mm, gated by completed start cohorts (default: inherit on resume, otherwise disabled)",
+    )
 
     args = parser.parse_args()
     if not 0.0 <= args.stage3_flat_retention_prob <= 1.0:
@@ -1878,6 +2184,7 @@ def main():
         delay_joint_vel_obs=args.delay_joint_vel_obs,
         stage3_mixed_spawn=args.stage3_mixed_spawn,
         stage3_flat_retention_prob=args.stage3_flat_retention_prob,
+        stage3_subcurriculum=args.stage3_subcurriculum,
         min_resume_std=args.min_resume_std,
         reset_optimizer_on_resume=args.reset_optimizer_on_resume,
     )

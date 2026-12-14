@@ -711,6 +711,49 @@ def compute_foot_flatness_penalty(
     return np.sum(per_foot * contact_w, axis=-1).astype(np.float32)
 
 
+# Only strengthen speed matching above the 30 mm/s creep gate. With a settled
+# 0.2125 m/s command, 4.21 preserves a full point over walking at that speed.
+STAGE3_STAIR_SPEED_BONUS = 1.21
+
+
+def _validate_reward_env_input(name: str, value, *, is_batch: bool, batch_size: int, dtype):
+    """Validate a scalar or one-value-per-environment reward input."""
+    raw = np.asarray(value)
+    if dtype is bool and raw.dtype.kind != "b":
+        if not np.issubdtype(raw.dtype, np.number) or not np.isfinite(raw).all():
+            raise ValueError(f"{name} must contain only finite boolean values")
+    values = raw.astype(dtype, copy=False) if dtype is not None else raw
+    valid_shape = (
+        values.ndim == 0 or (values.ndim == 1 and values.shape[0] in (1, batch_size))
+        if is_batch else values.ndim == 0 or values.shape == (1,)
+    )
+    if not valid_shape:
+        if is_batch:
+            raise ValueError(
+                f"{name} must be scalar or have shape ({batch_size},), got {values.shape}"
+            )
+        raise ValueError(f"{name} must be scalar for a single environment, got {values.shape}")
+    if not is_batch and values.shape == (1,):
+        return values[0]
+    if is_batch and values.ndim == 1 and values.shape[0] == 1 and batch_size > 1:
+        return np.broadcast_to(values, (batch_size,))
+    return values
+
+
+def _validate_control_dt(control_dt: float) -> float:
+    message = "control_dt must be a finite positive scalar"
+    try:
+        value = np.asarray(control_dt, dtype=np.float64)
+        if value.ndim != 0:
+            raise ValueError(message)
+        dt = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(message) from exc
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError(message)
+    return dt
+
+
 def compute_rewards(
     base_lin_vel: np.ndarray,
     cmd_lin_vel: np.ndarray,
@@ -754,11 +797,16 @@ def compute_rewards(
     head_err_ema: Optional[np.ndarray] = None,
     action_over_limit_threshold: Optional[float] = None,
     stair_start_x: float = 1.35,
+    stair_end_x: Optional[float] = None,
     head_scan_active: Union[bool, np.ndarray] = False,
     enforce_straight_heading: Optional[Union[bool, np.ndarray]] = None,
     stair_corridor_half_w: Optional[float] = None,
     curriculum_stairs_active: Union[bool, np.ndarray] = False,
     foot_pitch: Optional[np.ndarray] = None,
+    progress_gate: Optional[Union[float, np.ndarray]] = None,
+    prev_root_z: Optional[Union[float, np.ndarray]] = None,
+    control_dt: float = _DEFAULT_CFG.DEFAULT_DT,
+    stage3_preparation_grace: Union[bool, np.ndarray] = False,
 ) -> Union[
     Dict[str, Union[float, np.ndarray]],
     Tuple[Dict[str, Union[float, np.ndarray]], Dict[str, Union[float, np.ndarray]]],
@@ -768,7 +816,42 @@ def compute_rewards(
     Supports both single environment (1D arrays -> float rewards) and
     batched environments (2D arrays of shape (N, ...) -> 1D arrays of shape (N,)).
     When return_components=True, returns (reward_dict, weighted_terms_dict).
+    progress_gate is a [0, 1] gate computed from sustained world-X progress.
+    Supplying it also scales the stair speed bonus by achieved command progress.
+    prev_root_z enables ascent rewards for positive height gained this step.
+    control_dt is the environment control interval used by the stair speed bonus.
+    stage3_preparation_grace keeps gait shaping active during bounded runner preparation.
+    None preserves legacy behavior for either optional input.
     """
+    control_dt = _validate_control_dt(control_dt)
+    stair_end_val = None
+    if stair_end_x is not None:
+        if isinstance(stair_end_x, (bool, str)):
+            raise ValueError("stair_end_x must be a finite scalar")
+        try:
+            end_arr = np.asarray(stair_end_x, dtype=np.float64)
+            if end_arr.ndim != 0 or not np.isfinite(float(end_arr)):
+                raise ValueError("stair_end_x must be a finite scalar")
+            stair_end_val = np.float32(float(end_arr))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("stair_end_x must be a finite scalar") from exc
+
+    progress_values = None
+    if progress_gate is not None:
+        progress_values = np.asarray(progress_gate, dtype=np.float32)
+        if np.any(~np.isfinite(progress_values)):
+            raise ValueError("progress_gate must contain only finite values")
+
+    prev_root_z_values = None
+    if prev_root_z is not None:
+        prev_root_z_values = np.asarray(prev_root_z, dtype=np.float32)
+        if np.any(~np.isfinite(prev_root_z_values)):
+            raise ValueError("prev_root_z must contain only finite values")
+    if root_z is not None:
+        root_z_values = np.asarray(root_z, dtype=np.float32)
+        if np.any(~np.isfinite(root_z_values)):
+            raise ValueError("root_z must contain only finite values")
+
     if weights is None:
         weights = _DEFAULT_CFG.REWARD_WEIGHTS
 
@@ -781,20 +864,63 @@ def compute_rewards(
     f_contact = np.asarray(foot_contact, dtype=np.float32)
 
     is_batch = base_lin.ndim > 1
-    scan_mask = np.asarray(head_scan_active, dtype=bool)
-    stairs_active_mask = np.asarray(curriculum_stairs_active, dtype=bool)
+    batch_size = base_lin.shape[0] if is_batch else 1
+    for name, value in (
+        ("delta_root_x", delta_root_x), ("root_x", root_x), ("root_y", root_y),
+        ("clock_sin", clock_sin), ("clock_cos", clock_cos),
+        ("double_support_time", double_support_time), ("standstill_time", standstill_time),
+    ):
+        if value is not None:
+            _validate_reward_env_input(name, value, is_batch=is_batch, batch_size=batch_size, dtype=None)
+    if root_x is not None and not np.isfinite(np.asarray(root_x, dtype=np.float32)).all():
+        raise ValueError("root_x must contain only finite values")
+    if progress_values is not None:
+        progress_values = _validate_reward_env_input(
+            "progress_gate", progress_values, is_batch=is_batch, batch_size=batch_size, dtype=np.float32
+        )
+    if prev_root_z_values is not None:
+        prev_root_z_values = _validate_reward_env_input(
+            "prev_root_z", prev_root_z_values, is_batch=is_batch, batch_size=batch_size, dtype=np.float32
+        )
+    if root_z is not None:
+        root_z_values = _validate_reward_env_input(
+            "root_z", root_z_values, is_batch=is_batch, batch_size=batch_size, dtype=np.float32
+        )
+
+    scan_mask = _validate_reward_env_input(
+        "head_scan_active", head_scan_active, is_batch=is_batch, batch_size=batch_size, dtype=bool
+    )
+    stairs_active_mask = _validate_reward_env_input(
+        "curriculum_stairs_active", curriculum_stairs_active,
+        is_batch=is_batch, batch_size=batch_size, dtype=bool,
+    )
+    preparation_mask = _validate_reward_env_input(
+        "stage3_preparation_grace", stage3_preparation_grace,
+        is_batch=is_batch, batch_size=batch_size, dtype=bool,
+    )
+    straight_heading_mask = (
+        None if enforce_straight_heading is None else _validate_reward_env_input(
+            "enforce_straight_heading", enforce_straight_heading,
+            is_batch=is_batch, batch_size=batch_size, dtype=bool,
+        )
+    )
     # This runner mask identifies Stage 3, excluding flat-retention episodes.
-    # Keep every movement, displacement, and dwell guard below unchanged.
+    # Preparation only relaxes gait shaping; progress and dwell guards remain separate.
     stage3_lin_weight = np.where(stairs_active_mask, weights.get("stage3_tracking_lin_vel", 3.0),
                                 weights.get("tracking_lin_vel", 12.0))
     stage3_ang_weight = np.where(stairs_active_mask, weights.get("stage3_tracking_ang_vel", 1.5),
                                 weights.get("tracking_ang_vel", 4.0))
     stage3_lift_weight = np.where(stairs_active_mask, weights.get("stage3_foot_lift_reward", 8.0),
                                  weights.get("foot_lift_reward", 8.0))
+    on_stair_zone = None
     stair_flatness_scale = np.float32(1.0)
     if root_x is not None:
+        rx_arr = np.asarray(root_x, dtype=np.float32)
+        on_stair_zone = rx_arr >= np.float32(stair_start_x)
+        if stair_end_val is not None:
+            on_stair_zone = on_stair_zone & (rx_arr <= stair_end_val)
         stair_flatness_scale = np.where(
-            stairs_active_mask & (np.asarray(root_x, dtype=np.float32) >= np.float32(stair_start_x)),
+            stairs_active_mask & on_stair_zone,
             np.float32(weights.get("stage3_stair_flatness_scale", 0.25)), np.float32(1.0),
         )
     use_runner_contract = (
@@ -925,6 +1051,15 @@ def compute_rewards(
         else:
             forward_gate = 1.0
 
+    # Preparation relaxes minimum forward speed, never backward-motion guards.
+    preparation = (
+        stairs_active_mask
+        & preparation_mask
+        & active_walk
+        & (vel_x >= 0.0)
+        & (dx >= 0.0)
+    )
+
     # Weighted world-X forward progress reward (computed once at weight 40.0)
     w_fwd_progress = float(weights.get("forward_progress", 40.0))
     if is_batch:
@@ -1001,10 +1136,10 @@ def compute_rewards(
         # Active only when commanded to move and actually moving forward (vel_x >= 0.05)
         cmd_active = (np.linalg.norm(cmd_lin[..., :2], axis=-1) > 0.05).astype(np.float32)
         if is_batch:
-            forward_active = (vel_x > 0.02).astype(np.float32)
+            forward_active = ((vel_x > 0.02) | preparation).astype(np.float32)
             r_feet_air_time = np.sum(air_reward, axis=-1) * cmd_active * forward_active
         else:
-            forward_active = float(vel_x > 0.02)
+            forward_active = float((vel_x > np.float32(0.02)) | preparation)
             r_feet_air_time = float(np.sum(air_reward) * cmd_active * forward_active)
     else:
         r_feet_air_time = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
@@ -1015,7 +1150,7 @@ def compute_rewards(
     if d_min is not None:
         if is_batch and scan_mask.ndim > 0:
             r_track_ang_vel = r_track_ang_vel * np.where(scan_mask, np.float32(1.0), ang_vel_mask(d_min))
-        elif not head_scan_active:
+        elif not scan_mask:
             r_track_ang_vel = r_track_ang_vel * ang_vel_mask(d_min)
 
     # 3. Upright posture reward (gravity projection along body Z should be -1.0)
@@ -1138,11 +1273,13 @@ def compute_rewards(
             np.clip((z_lift - 0.0005) / max(float(target_h) - 0.0005, 1e-4), 0.0, 1.0)
         )
         raw_lift = np.sum(lift_prog * is_swing_lift, axis=-1)
+        has_stance = np.any((fz_abs >= 1.0) & (f_contact[..., :2] > 0.0), axis=-1)
+        # A forward velocity spike cannot substitute for support on the stairs.
+        lift_gate = ((active_walk & ((vel_x > np.float32(0.02)) | preparation)) | turn_progress)
+        lift_gate &= ~stairs_active_mask | has_stance
         if is_batch:
-            lift_gate = ((active_walk & (vel_x > 0.02)) | turn_progress).astype(np.float32)
             r_foot_lift = (raw_lift * lift_gate * r_upright).astype(np.float32)
         else:
-            lift_gate = 1.0 if ((active_walk and float(vel_x) > 0.02) or turn_progress) else 0.0
             r_foot_lift = float(raw_lift * lift_gate * float(r_upright))
     else:
         r_clearance = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
@@ -1202,18 +1339,25 @@ def compute_rewards(
 
     # The gauntlet bonus is earned on the stairs with accepted world-X progress,
     # not by matching a slow avoidance command anywhere in the slalom.
-    if np.any(stairs_active_mask) and root_x is not None:
-        on_stairs = np.asarray(root_x, dtype=np.float32) >= np.float32(stair_start_x)
+    if np.any(stairs_active_mask) and on_stair_zone is not None:
+        on_stairs = on_stair_zone
+        progress_fraction = np.float32(1.0)
+        speed_match_scale = np.float32(2.0)
+        if progress_gate is not None:
+            commanded_dx = np.maximum(cmd_x * np.float32(control_dt), np.float32(1e-6))
+            progress_fraction = np.clip(dx / commanded_dx, 0.0, 1.0)
+            sustained = np.clip(2.0 * progress_values - 1.0, 0.0, 1.0)
+            speed_match_scale = np.float32(3.0) + np.float32(STAGE3_STAIR_SPEED_BONUS) * sustained
         if is_batch:
             speed_gate = (active_walk & (vel_x > np.float32(0.05)) & (dx > 0.0) & on_stairs).astype(np.float32)
-            speed_match = np.float32(2.0) * np.exp(-np.square(vel_x - cmd_x) / np.float32(0.005)) * speed_gate
+            speed_match = speed_match_scale * np.exp(-np.square(vel_x - cmd_x) / np.float32(0.005)) * speed_gate * progress_fraction
             stair_prog = np.float32(80.0) * np.maximum(np.float32(0.0), dx) * speed_gate
             r_stair_speed_match = (speed_match + stair_prog).astype(np.float32)
         else:
             speed_gate = np.float32(
                 active_walk and vel_x > np.float32(0.05) and dx > 0.0 and on_stairs
             )
-            speed_match = np.float32(2.0) * np.exp(-np.square(np.float32(vel_x) - np.float32(cmd_x)) / np.float32(0.005)) * speed_gate
+            speed_match = speed_match_scale * np.exp(-np.square(np.float32(vel_x) - np.float32(cmd_x)) / np.float32(0.005)) * speed_gate * progress_fraction
             stair_prog = np.float32(80.0) * max(np.float32(0.0), np.float32(dx)) * speed_gate
             r_stair_speed_match = float(np.float32(speed_match + stair_prog))
     else:
@@ -1222,28 +1366,35 @@ def compute_rewards(
     if np.any(stairs_active_mask):
         if is_batch:
             r_stage3_pivot = (
-                (cmd_x <= np.float32(0.05))
+                stairs_active_mask
+                & (cmd_x <= np.float32(0.05))
                 & (np.abs(cmd_yaw_rate) > np.float32(0.05))
-                & (vel_x < np.float32(0.05))
+                & ((vel_x < np.float32(0.05)) | (dx < np.float32(0.05) * np.float32(control_dt)))
             ).astype(np.float32)
         else:
             r_stage3_pivot = float(
                 cmd_x <= np.float32(0.05)
                 and abs(float(cmd_yaw_rate)) > np.float32(0.05)
-                and vel_x < np.float32(0.05)
+                and (vel_x < np.float32(0.05) or dx < np.float32(0.05) * np.float32(control_dt))
             )
     else:
         r_stage3_pivot = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
 
-    # 10. Stair ascent elevation reward (x >= stair_start_x). Curriculum stages
+    # 10. Stair ascent reward (x >= stair_start_x). Curriculum stages
     # explicitly opt in; standalone stairs and legacy callers keep their reward.
-    if (root_x is not None and root_z is not None
+    if (on_stair_zone is not None and root_z is not None
             and (terrain_mode != "curriculum" or np.any(stairs_active_mask))):
-        rx = np.asarray(root_x, dtype=np.float32)
         rz = np.asarray(root_z, dtype=np.float32)
-        stair_mask = (rx >= float(stair_start_x)).astype(np.float32)
-        # Baseline matches flat walking just below BASE_HEIGHT_M
-        elevation_gain = np.clip(rz - (BASE_HEIGHT_M - 0.003), 0.0, 0.050)
+        stair_mask = on_stair_zone.astype(np.float32)
+        if prev_root_z_values is None:
+            # Retain the baseline for callers without height history.
+            elevation_gain = np.clip(rz - (BASE_HEIGHT_M - 0.003), 0.0, 0.050)
+        else:
+            with np.errstate(over="ignore", invalid="ignore"):
+                delta_z = rz - prev_root_z_values
+            if np.any(~np.isfinite(delta_z)):
+                raise ValueError("delta_z must contain only finite values")
+            elevation_gain = np.clip(delta_z, 0.0, 0.050)
         r_stair_ascent = stair_mask * elevation_gain * 10.0
     else:
         r_stair_ascent = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
@@ -1408,14 +1559,14 @@ def compute_rewards(
         w_heading = weights.get("heading_penalty", -2.0)
         if is_batch:
             straight_turn_mask = (
-                (np.abs(cmd_yaw_rate) < 0.05) if enforce_straight_heading is None
-                else np.asarray(enforce_straight_heading, dtype=bool)
+                (np.abs(cmd_yaw_rate) < 0.05) if straight_heading_mask is None
+                else straight_heading_mask
             )
             r_heading = (w_heading * np.square(yaw_diff) * walk_mode_mask * straight_turn_mask).astype(np.float32)
         else:
             straight_turn_mask = (
-                bool(np.abs(cmd_yaw_rate) < 0.05) if enforce_straight_heading is None
-                else bool(enforce_straight_heading)
+                bool(np.abs(cmd_yaw_rate) < 0.05) if straight_heading_mask is None
+                else bool(straight_heading_mask)
             )
             r_heading = float(w_heading * np.square(yaw_diff)) if (walk_mode_mask and straight_turn_mask) else 0.0
 
@@ -1468,7 +1619,7 @@ def compute_rewards(
         sync_score = (1.0 - np.abs(left_c - desired_L)) + (1.0 - np.abs(right_c - desired_R))
         w_gait_sync = weights.get("gait_sync", 1.2)
         if is_batch:
-            fwd_gate = ((vel_x > 0.02) & active_walk).astype(np.float32)
+            fwd_gate = (((vel_x > 0.02) | preparation) & active_walk).astype(np.float32)
             mode_gate = walk_mode_mask.astype(np.float32)
             dwell_gate = (1.0 - r_double_support).astype(np.float32)
             contact_gate = ((left_c + right_c) > 0.0).astype(np.float32)
@@ -1478,10 +1629,10 @@ def compute_rewards(
                 else 1.0
             )
             r_gait_sync = (
-                w_gait_sync * sync_score * forward_gait_gate * is_moving_cmd * mode_gate * dwell_gate * contact_gate * swing_gate
+                w_gait_sync * sync_score * np.maximum(forward_gait_gate, preparation) * is_moving_cmd * mode_gate * dwell_gate * contact_gate * swing_gate
             ).astype(np.float32)
         else:
-            fwd_gate = 1.0 if (float(vel_x) > 0.02 and active_walk) else 0.0
+            fwd_gate = 1.0 if ((vel_x > np.float32(0.02) or preparation) and active_walk) else 0.0
             mode_gate = 1.0 if walk_mode_mask else 0.0
             dwell_gate = 1.0 - float(r_double_support)
             contact_gate = 1.0 if (float(left_c) + float(right_c)) > 0.0 else 0.0
@@ -1491,7 +1642,7 @@ def compute_rewards(
                 else 1.0
             )
             r_gait_sync = float(
-                w_gait_sync * sync_score * forward_gait_gate * is_moving_cmd * mode_gate * dwell_gate * contact_gate * swing_gate
+                w_gait_sync * sync_score * max(forward_gait_gate, float(preparation)) * is_moving_cmd * mode_gate * dwell_gate * contact_gate * swing_gate
             )
         if clock_cos is not None and joint_pos is not None:
             q_ref = compute_reference_gait_targets(c_sin, clock_cos)
@@ -1511,6 +1662,29 @@ def compute_rewards(
     else:
         r_gait_sync = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
         r_gait_imitation = np.zeros(base_lin.shape[0], dtype=np.float32) if is_batch else 0.0
+
+    if progress_gate is not None:
+        progress = np.broadcast_to(progress_values, base_lin.shape[:-1])
+        progress = np.clip(progress, 0.0, 1.0)
+        # Preserve gait rewards for commanded pivots that are actually turning,
+        # while gating stair ascent on real forward progression.
+        stage3_progress_gate = np.where(stairs_active_mask & ~turn_progress, progress, np.float32(1.0))
+        stage3_ascent_gate = np.where(stairs_active_mask, progress, np.float32(1.0))
+        stage3_gait_gate = np.maximum(stage3_ascent_gate, preparation.astype(np.float32))
+        # Gate tracking bonuses only; retain negative costs when progress stalls.
+        r_track_lin_vel = np.where(
+            r_track_lin_vel > 0.0, r_track_lin_vel * stage3_progress_gate, r_track_lin_vel
+        )
+        r_track_ang_vel = np.where(
+            r_track_ang_vel > 0.0, r_track_ang_vel * stage3_progress_gate, r_track_ang_vel
+        )
+        r_foot_contact *= stage3_progress_gate
+        r_alive *= stage3_progress_gate
+        r_foot_lift *= stage3_gait_gate
+        r_gait_sync *= stage3_gait_gate
+        r_gait_imitation *= stage3_gait_gate
+        r_feet_air_time *= stage3_gait_gate
+        r_stair_ascent *= stage3_ascent_gate
 
     w_limit = weights.get("joint_limit_penalty", -0.2)
     limit_scale = -w_limit if w_limit < 0 else w_limit

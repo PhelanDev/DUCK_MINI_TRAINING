@@ -145,6 +145,28 @@ def test_isaac_contract_boundaries_and_terminations():
     assert fallen2[0].item() is True
 
 
+def test_touchdown_rewards_elapsed_air_time_once_per_foot():
+    from sim.isaac.contract import ISAAC_CONTRACT, compute_locomotion_rewards_torch
+    from sim.isaac.direct_env import advance_foot_contacts
+
+    air = torch.zeros(2, 2)
+    previous = torch.ones(2, 2, dtype=torch.bool)
+    walking = torch.tensor([[0.18, 0., 0.]] * 2)
+    joints = torch.zeros(2, 8)
+    for tick in range(12):
+        contact = torch.tensor([[tick >= 10, True], [True, tick >= 4]])
+        air, touchdown, elapsed = advance_foot_contacts(air, previous, contact, ISAAC_CONTRACT.control_dt)
+        previous = contact
+        _, terms = compute_locomotion_rewards_torch(
+            walking, torch.zeros_like(walking), torch.tensor([[0., 0., -1.]] * 2), walking,
+            joints, joints, joints, joints, joints, joints, contact.float(), torch.zeros(2, 2, 2),
+            elapsed, touchdown.float(), torch.full((2,), 0.0036), torch.zeros(2), torch.ones(2),
+            torch.zeros(2, dtype=torch.bool),
+        )
+        torch.testing.assert_close(terms["feet_air_time"], torch.tensor([0.48 if tick == 10 else 0., 0.]))
+    assert not air.any()
+
+
 def test_isaac_rewards_and_symmetry_compatibility():
     from sim.isaac.contract import ISAAC_CONTRACT, compute_locomotion_rewards_torch
 

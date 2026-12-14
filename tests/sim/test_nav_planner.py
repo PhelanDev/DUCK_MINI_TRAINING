@@ -3,7 +3,10 @@ import math
 import numpy as np
 import pytest
 
-from sim.behaviors.nav_planner import LidarWaypointPlanner, NavPlannerConfig, RAY_ANGLES
+from sim.behaviors.nav_planner import (
+    LidarWaypointPlanner, NavPlannerConfig, RAY_ANGLES,
+    apply_stage3_lane_command, slew_limit_stage3_command,
+)
 
 
 @pytest.mark.parametrize("distance", [0.151, 0.20, 0.35, 0.549, 0.55, 0.75, 2.0])
@@ -476,6 +479,161 @@ def test_stage3_stair_edge_braking_depends_smoothly_on_outward_heading():
         runner.close()
 
 
+@pytest.mark.parametrize("side", [-1.0, 1.0])
+@pytest.mark.parametrize("turn, safe_dist", [(0.55, 0.45), (0.275, 0.60)])
+def test_stage3_avoidance_releases_smoothly_across_safe_distance(side, turn, safe_dist):
+    command = np.array([0.20, 0.0, side * turn], dtype=np.float32)
+    position = np.array([1.3416, side * 0.75], dtype=np.float32)
+    clearances = np.unique(np.r_[
+        np.arange(180, 1101) / 1000.0, 0.412432, 0.412433,
+        np.nextafter(safe_dist, 0.0), safe_dist, np.nextafter(safe_dist, np.inf),
+    ])
+    previous = command
+    targets, limited = [], []
+    for clearance in clearances:
+        target = apply_stage3_lane_command(
+            command, position, 0.0, 1.70, 0.45, 0.55,
+            fwd_clearance=clearance, safe_dist=safe_dist,
+        )
+        previous = slew_limit_stage3_command(target, previous, 0.02)
+        targets.append(side * target[2])
+        limited.append(side * previous[2])
+
+    clear_turn = apply_stage3_lane_command(command, position, 0.0, 1.70, 0.45, 0.55)[2]
+    assert side * clear_turn < 0.0
+    for values in (np.array(targets), np.array(limited)):
+        np.testing.assert_allclose(values[clearances <= safe_dist], turn, atol=1e-7)
+        assert values[-1] == pytest.approx(side * clear_turn)
+        assert np.all(np.diff(values) <= 1e-7)
+        assert np.max(np.abs(np.diff(values))) < 0.01
+
+
+@pytest.mark.parametrize("side", [-1.0, 1.0])
+@pytest.mark.parametrize("direction", ["increasing", "decreasing"])
+@pytest.mark.parametrize("scan", ["partial", "all_blocked"])
+def test_stage3_planner_lane_slew_yaw_is_continuous_across_safe_distance(side, direction, scan):
+    planner = LidarWaypointPlanner()
+    position = np.array([1.3416, side * 0.75], dtype=np.float32)
+    goal = np.array([3.7, 0.0], dtype=np.float32)
+    clearances = np.unique(np.r_[
+        np.linspace(0.44, 0.46, 101), 0.449999, 0.450001,
+    ])
+    if direction == "decreasing":
+        clearances = clearances[::-1]
+
+    previous = np.zeros(3, dtype=np.float32)
+    planner_yaws, lane_yaws, limited_yaws = [], [], []
+    for clearance in clearances:
+        if scan == "all_blocked":
+            rays = np.full(5, clearance, dtype=np.float32)
+        else:
+            rays = np.array([clearance] * 3 + [2.0, 2.0], dtype=np.float32)
+            if side < 0.0:
+                rays = rays[::-1]
+
+        command = planner.compute_command(
+            position, 0.0, goal, rays, continuous_steering=True,
+        )
+        lane_command = apply_stage3_lane_command(
+            command, position, 0.0, 1.70, 0.45, 0.55, lidar_ranges=rays,
+        )
+        previous = slew_limit_stage3_command(lane_command, previous, 0.02)
+        planner_yaws.append(float(command[2]))
+        lane_yaws.append(float(lane_command[2]))
+        limited_yaws.append(float(previous[2]))
+
+    # Near the boundary, steering should remain toward the goal on either side;
+    # changing the scan order must not reverse yaw or create a boundary step.
+    goal_turn_sign = -side
+    planner_yaws = np.asarray(planner_yaws)
+    lane_yaws = np.asarray(lane_yaws)
+    limited_yaws = np.asarray(limited_yaws)
+    for yaws in (planner_yaws, lane_yaws, limited_yaws):
+        assert np.all(goal_turn_sign * yaws > 0.0)
+    for yaws in (planner_yaws, lane_yaws):
+        assert np.max(np.abs(np.diff(yaws))) < 0.01
+    assert np.max(np.abs(np.diff(limited_yaws))) <= 5.95 * 0.02 + 1e-6
+
+    below = int(np.flatnonzero(clearances == 0.449999)[0])
+    above = int(np.flatnonzero(clearances == 0.450001)[0])
+    for yaws in (planner_yaws, lane_yaws, limited_yaws):
+        assert yaws[below] * yaws[above] > 0.0
+        assert abs(yaws[below] - yaws[above]) < 0.01
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize("rays,y,yaw,turn", [
+    ([0.35, None, 2, 2, 2], 0.0, 0.0, 1),
+    ([2, None, 0.40, 2, 2], 0.20, 0.0, 1),
+    ([2, 2, 0.35, None, 2], 0.0, 0.0, -1),
+    ([2, 2, 0.35, None, 2], 0.0, -0.1, -1),
+    ([0.50, 2, 0.35, None, 2], 0.18, 0.0, -1),
+    ([1, 1, 0.30, None, 2], 0.0, 0.0, -1),
+    ([2, None, 0.38, 2, 2], 0.0, 0.25, 1),
+])
+def test_stage3_single_ray_jitter_with_nearby_obstacle(rays, y, yaw, turn, mirror):
+    planner = LidarWaypointPlanner()
+    if mirror:
+        rays, y, yaw, turn = rays[::-1], -y, -yaw, -turn
+    pos = np.array([1.3416, y])
+    for pair in ((0.449999, 0.450001), (0.450001, 0.449999)):
+        previous = np.zeros(3, dtype=np.float32)
+        outputs = []
+        for d in (pair[0],) * 6 + pair * 6 + (pair[1],) * 6:
+            scan = np.array([d if r is None else r for r in rays], np.float32)
+            cmd = planner.compute_command(pos, yaw, [3.7, 0], scan, continuous_steering=True)
+            target = apply_stage3_lane_command(cmd, pos, yaw, 1.70, 0.45, 0.55, lidar_ranges=scan)
+            previous = slew_limit_stage3_command(target, previous, 0.02)
+            outputs.append((cmd[2], target[2], previous[2]))
+        settled = np.asarray(outputs[5:])
+        assert np.max(np.ptp(settled, axis=0)) < 0.001
+        assert np.all(settled * turn > 0)
+
+
+def test_continuous_steering_stops_for_raw_blockage_and_releases_smoothly():
+    planner = LidarWaypointPlanner()
+
+    def command(rays):
+        return planner.compute_command([0, 0], 0, [2, 0], rays, continuous_steering=True)
+
+    for distance in [0.18, 0.30, 0.40, 0.449999, 0.45]:
+        vx, _, wz = command([distance] * 5)
+        assert vx == 0 and abs(wz) > 0.05
+    assert command([2, 2, 0.15, 2, 2])[0] == 0
+    assert command([2, 2, planner.cfg.stop_dist, 2, 2])[0] == 0
+    # Inflation alone must not stop forward motion when an opening remains.
+    for scan in ([0.30, 0.30, 0.30, 0.30, 2], [0.30, 0.30, 0.30, 0.31, 0.31]):
+        assert command(scan)[2] > 0.05
+        assert command(scan[::-1])[2] < -0.05
+    assert command([0.30, 0.30, 0.30, 0.30, 2])[0] > 0
+    speeds = [command([d] * 5)[0] for d in np.linspace(0.44, 0.51, 141)]
+    assert speeds[0] == 0 and speeds[-1] > 0.20
+    assert np.max(np.abs(np.diff(speeds))) < 0.01
+
+
+@pytest.mark.parametrize("side", [-1.0, 1.0])
+def test_stage3_lidar_jitter_keeps_slewing_toward_full_avoidance(side):
+    planner = LidarWaypointPlanner()
+    position = np.array([1.3416, side * 0.75], dtype=np.float32)
+    previous = np.zeros(3, dtype=np.float32)
+    for clearance in (0.412432, 0.412433) * 5:
+        rays = np.array([clearance] * 3 + [2.0, 2.0], dtype=np.float32)
+        if side < 0:
+            rays = rays[::-1]
+        command = planner.compute_command(
+            position, 0.0, np.array([3.7, 0.0]), rays, continuous_steering=True,
+        )
+        assert side * command[2] == pytest.approx(0.55)
+        target = apply_stage3_lane_command(
+            command, position, 0.0, 1.70, 0.45, 0.55, lidar_ranges=rays,
+        )
+        limited = slew_limit_stage3_command(target, previous, 0.02)
+        expected = slew_limit_stage3_command(command, previous, 0.02)
+        assert limited[2] == pytest.approx(expected[2])
+        previous = limited
+    assert side * previous[2] == pytest.approx(0.55)
+
+
 def test_stage3_lane_command_is_rate_limited_near_obstacle_and_stair_approach():
     from sim.env.run_parallel_sim import ParallelSimRunner
 
@@ -491,5 +649,129 @@ def test_stage3_lane_command_is_rate_limited_near_obstacle_and_stair_approach():
         assert abs(float(runner.commands[0, 2])) <= 0.12 + 1e-6
     finally:
         runner.close()
+
+
+def test_continuous_steering_never_cancels_escape_or_flips_at_pi_boundary():
+    planner = LidarWaypointPlanner()
+    pos = np.array([1.34, 0.0], dtype=np.float32)
+    goal = np.array([3.7, 0.0], dtype=np.float32)
+
+    # Asymmetric close-obstacle scans near 0.45 m must preserve escape authority and mirror symmetry.
+    for rays_fn, sign in (
+        (lambda d: np.array([d, 0.30, 0.30, 0.30, 0.445], dtype=np.float32), -1.0),
+        (lambda d: np.array([0.445, 0.30, 0.30, 0.30, d], dtype=np.float32), 1.0),
+    ):
+        c1 = planner.compute_command(pos, 0.0, goal, rays_fn(0.449999), continuous_steering=True)
+        c2 = planner.compute_command(pos, 0.0, goal, rays_fn(0.450001), continuous_steering=True)
+        assert sign * c1[2] == pytest.approx(0.55)
+        assert sign * c2[2] == pytest.approx(0.55)
+        assert abs(float(c1[2] - c2[2])) < 1e-4
+
+    for scan in (
+        [2.0, 0.305, 0.17, 0.30, 2.0],
+        [0.30, 0.30, 0.30, 0.295, 0.30],
+        [0.30, 0.30, 0.30, 0.30, 0.295],
+    ):
+        left_open = planner.compute_command([0, 0], 0.0, [2, 0], scan, continuous_steering=True)
+        right_open = planner.compute_command([0, 0], 0.0, [2, 0], scan[::-1], continuous_steering=True)
+        assert left_open[0] == 0.0 and right_open[0] == 0.0
+        assert abs(left_open[2]) == pytest.approx(0.55)
+        assert left_open[2] == pytest.approx(-right_open[2])
+
+    # Near goal_bearing = +/-pi, crossing 0.45 m must not flip the escape branch.
+    for yaw, rays_fn in (
+        (np.pi, lambda d: np.array([0.455, 0.425, 0.425, 0.425, d], dtype=np.float32)),
+        (2.748936, lambda d: np.array([0.425, 0.425, 0.425, d, 2.0], dtype=np.float32)),
+        (2.82974604, lambda d: np.array([2.0, d, 0.425, 2.0, 2.0], dtype=np.float32)),
+    ):
+        prev = np.zeros(3, dtype=np.float32)
+        outs = []
+        for d in (0.449999, 0.450001) * 4:
+            scan = rays_fn(d)
+            cmd = planner.compute_command(pos, yaw, goal, scan, continuous_steering=True)
+            lane = apply_stage3_lane_command(cmd, pos, yaw, 1.70, 0.45, 0.55, lidar_ranges=scan)
+            prev = slew_limit_stage3_command(lane, prev, 0.02)
+            outs.append((float(cmd[2]), float(lane[2]), float(prev[2])))
+        assert outs[0][0] * outs[1][0] > 0.0
+        assert abs(outs[0][1] - outs[1][1]) < 0.005
+
+
+def test_continuous_steering_projection_sweep_has_bounded_slope():
+    planner = LidarWaypointPlanner()
+    ds = np.linspace(0.25, 0.46, 2101)
+    wzs = np.array([
+        float(planner.compute_command([1.34, 0.0], 0.0, [3.7, 0.0], [2.0, 2.0, d, 2.0, 2.0], continuous_steering=True)[2])
+        for d in ds
+    ])
+    assert np.max(np.abs(np.diff(wzs))) < 0.005
+
+
+def test_slew_limit_prioritizes_emergency_forward_braking():
+    planner = LidarWaypointPlanner()
+    blocked_cmd = planner.compute_command([1.0, 0.0], 0.0, [3.7, 0.0], [2.0, 2.0, 0.15, 2.0, 2.0], continuous_steering=True)
+    assert blocked_cmd[0] == 0.0
+    braked = slew_limit_stage3_command(blocked_cmd, np.array([0.2125, 0.0, 0.0], dtype=np.float32), 0.02)
+    assert braked[0] == 0.0
+
+    accel = slew_limit_stage3_command(
+        np.array([0.2125, 0.0, 0.0], dtype=np.float32), np.zeros(3, dtype=np.float32), 0.02,
+    )
+    assert accel[0] == pytest.approx(1.49 * 0.02, abs=1e-6)
+
+
+def test_continuous_steering_escape_hint_hysteresis_holds_direction_across_small_gap_noise():
+    planner = LidarWaypointPlanner()
+    prev_wz = 0.0
+    signs = []
+    for left_gap, right_gap in ((0.302, 0.300), (0.300, 0.302)) * 5:
+        scan = np.array([right_gap, 0.30, 0.17, 0.30, left_gap], dtype=np.float32)
+        cmd = planner.compute_command([0.0, 0.0], 0.0, [2.0, 0.0], scan, continuous_steering=True, escape_hint=prev_wz)
+        prev_wz = float(cmd[2])
+        signs.append(np.sign(prev_wz))
+    assert all(s == 1.0 for s in signs)
+
+
+@pytest.mark.parametrize("scan", [[2, .43, .17, None, 2], [.37, .30, .17, .30, None]])
+@pytest.mark.parametrize("first", [-1, 1])
+def test_stage3_escape_ignores_side_gap_jitter_in_both_directions(scan, first):
+    from sim.env.run_parallel_sim import ParallelSimRunner
+
+    runner = ParallelSimRunner(num_envs=2, num_threads=1, stage=3, terrain_mode="curriculum")
+    try:
+        for d in runner.datas:
+            d.qpos[:2] = [1.34, 0]
+            d.qpos[3:7] = [1, 0, 0, 0]
+        # Old slew points against the opening. The two environments are mirrors.
+        runner.last_stage3_commands[:, 2] = [-.238, .238]
+        hints = runner.last_stage3_commands[:, 2].copy()
+        targets = []
+        for direction in (first, -first) * 8:
+            rays = np.array([.45 + direction * 1e-6 if r is None else r for r in scan], np.float32)
+            target = runner.nav_planner.compute_command(
+                [1.34, 0], 0., [3.7, 0], rays, continuous_steering=True, escape_hint=hints[0],
+            )
+            targets.append(target[2])
+            runner.update_nav_commands([0, 1], lidar_obs=np.stack([rays, rays[::-1]]))
+            np.testing.assert_allclose(runner.commands[:, 0], 0.0, atol=1e-6)
+            np.testing.assert_allclose(runner.commands[0, 2], -runner.commands[1, 2], atol=1e-6)
+            assert np.all(np.abs(runner.commands[:, 2] - hints) <= .119001)
+            hints = runner.commands[:, 2].copy()
+        assert np.ptp(targets) < 1e-4
+        np.testing.assert_allclose(hints, [.55, -.55], atol=1e-6)
+    finally:
+        runner.close()
+
+
+@pytest.mark.parametrize('side', [-1, 1])
+def test_stage3_lane_braking_preserves_a_turn_at_the_edge(side):
+    pos, yaw = [1.34, side * .46], side * math.pi / 2
+    rays = [.44] * 4 + [.4619037]
+    if side < 0:
+        rays.reverse()
+    planner = LidarWaypointPlanner()
+    # Runner lookahead at the edge is 0.55 m.
+    cmd = planner.compute_command(pos, yaw, [1.89, 0], rays, continuous_steering=True)
+    lane = apply_stage3_lane_command(cmd, pos, yaw, 1.70, .45, .55, lidar_ranges=rays)
+    assert abs(lane[0]) < 1e-6 and abs(lane[2]) > .05
 
 

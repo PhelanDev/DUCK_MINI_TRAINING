@@ -29,6 +29,23 @@ _MISSING_ISAAC_MSG = (
     "See docs/isaac_v2_migration.md for installation and parity instructions."
 )
 
+
+def advance_foot_contacts(feet_air_time, previous_contact, contact, control_dt):
+    """Advance per-foot air-time state and preserve elapsed time on touchdown."""
+    if feet_air_time.shape != previous_contact.shape or contact.shape != previous_contact.shape:
+        raise ValueError("foot air-time and contact tensors must have matching shapes")
+    if feet_air_time.ndim != 2 or feet_air_time.shape[1] != 2:
+        raise ValueError("foot contact tensors must have shape (N, 2)")
+    dt = torch.as_tensor(control_dt, dtype=feet_air_time.dtype, device=feet_air_time.device)
+    if dt.ndim != 0 or not torch.isfinite(dt).item() or dt.item() <= 0.0:
+        raise ValueError("control_dt must be a finite positive scalar")
+    current = contact.to(dtype=torch.bool)
+    previous = previous_contact.to(dtype=torch.bool)
+    touchdown = ~previous & current
+    elapsed_at_touchdown = torch.where(touchdown, feet_air_time, torch.zeros_like(feet_air_time))
+    updated_air_time = torch.where(current, torch.zeros_like(feet_air_time), feet_air_time + dt)
+    return updated_air_time, touchdown, elapsed_at_touchdown
+
 if ISAACLAB_AVAILABLE:
     @configclass
     class CyberDuckV2EnvCfg(DirectRLEnvCfg):
@@ -126,8 +143,9 @@ if ISAACLAB_AVAILABLE:
             f_z = self.contact_sensor.data.net_forces_w[:, self._sensor_foot_ids, 2].clamp(min=0.0)
             c_bin = (f_z > ISAAC_CONTRACT.contact_force_threshold_n).float()
             c_bool = c_bin > 0.5
-            touchdown = (~self.prev_contact) & c_bool
-            self.feet_air_time = torch.where(c_bool, torch.zeros_like(self.feet_air_time), self.feet_air_time + ISAAC_CONTRACT.control_dt)
+            self.feet_air_time, touchdown, touchdown_air_time = advance_foot_contacts(
+                self.feet_air_time, self.prev_contact, c_bool, ISAAC_CONTRACT.control_dt
+            )
             self.prev_contact = c_bool
             self.double_support_time = torch.where(c_bool[:, 0] & c_bool[:, 1], self.double_support_time + ISAAC_CONTRACT.control_dt, torch.zeros_like(self.double_support_time))
             self.standstill_time = torch.where(self.robot.data.root_lin_vel_b[:, 0] < 0.04, self.standstill_time + ISAAC_CONTRACT.control_dt, torch.zeros_like(self.standstill_time))
@@ -144,7 +162,7 @@ if ISAACLAB_AVAILABLE:
                 self.robot.data.joint_pos[:, self._joint_ids], self.robot.data.joint_vel[:, self._joint_ids],
                 self.last_joint_vel, self.last_torques, self.raw_actions, self.last_actions,
                 c_bin, self.robot.data.body_lin_vel_w[:, self._foot_body_ids, :2],
-                self.feet_air_time, touchdown.float(), dx, s_t, c_t, self._last_fallen,
+                touchdown_air_time, touchdown.float(), dx, s_t, c_t, self._last_fallen,
                 double_support_time=self.double_support_time, standstill_time=self.standstill_time,
                 sole_clearance=sole_clearance, foot_contact_forces_z=f_z,
                 foot_pitch=compute_foot_pitch_torch(self.robot.data.body_quat_w[:, self._foot_body_ids]),

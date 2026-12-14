@@ -138,7 +138,7 @@ def test_stage3_viewer_nav_lookahead_lane_slew_and_runner_parity(monkeypatch, po
     data = SimpleNamespace(qpos=np.array([*pos, 0.2, math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)]),
                            sensordata=np.zeros(14))
     yaw = float(viewer.quat_to_yaw(data.qpos[3:7]))
-    planner = Mock(cfg=SimpleNamespace(max_wz=0.55))
+    planner = Mock(cfg=viewer.NavPlannerConfig.curriculum())
     raw_cmd = np.array([0.25, 0.02, 0.30], dtype=np.float32)
     planner.compute_command_from_quat.return_value = raw_cmd.copy()
     scanner = Mock()
@@ -176,36 +176,28 @@ def test_reset_viewer_nav_state_clears_scanner_and_command_in_place():
 
     scanner = Mock()
     last = np.ones(3, dtype=np.float32)
-    ctx = {"scanner": scanner, "last_stage3_cmd": last}
+    ctx = {"scanner": scanner, "last_stage3_cmd": last, "stage3_escape_yaw": 0.55}
     _reset_viewer_nav_state(ctx)
     scanner.reset.assert_called_once_with()
     assert ctx["last_stage3_cmd"] is last
+    assert ctx["stage3_escape_yaw"] == 0.0
     np.testing.assert_array_equal(last, 0.0)
     _reset_viewer_nav_state({})
     _reset_viewer_nav_state({"scanner": None})
 
 
-@pytest.mark.parametrize("pos,yaw", [((0.5, 0.2), 0.1), ((1.5, 0.44), 0.6),
-                                    ((1.7, -0.46), -0.6), ((2.0, 0.0), -0.8)])
-def test_stage3_lane_command_matches_original_math(pos, yaw):
-    import math
+@pytest.mark.parametrize("pos,yaw,expected", [
+    ((0.5, 0.2), 0.1, [0.25, 0.02, 0.30]),
+    ((1.5, 0.44), 0.6, [0.104012, 0.02, -0.55]),
+    ((1.7, -0.46), -0.6, [0.0875, 0.02, 0.55]),
+    ((2.0, 0.0), -0.8, [0.25, 0.02, 0.55]),
+])
+def test_stage3_clear_lane_brakes_for_outward_motion_and_turns_inward(pos, yaw, expected):
     from sim.behaviors.nav_planner import apply_stage3_lane_command
 
     command = np.array([0.25, 0.02, 0.30], dtype=np.float32)
-    x, y = map(float, np.asarray(pos, dtype=np.float32))
-    stair_min_x, half_w, max_wz = 1.60, 0.45, 0.55
-    lane_t = float(np.clip((x - (stair_min_x - 0.80)) / 0.90, 0, 1))
-    lane_weight = lane_t * lane_t * (3.0 - 2.0 * lane_t)
-    target_yaw = math.atan2(-y, max(0.35, stair_min_x + 0.20 - x))
-    error = math.atan2(math.sin(target_yaw - yaw), math.cos(target_yaw - yaw))
-    edge_t = float(np.clip((abs(y) - (half_w - 0.06)) / 0.06, 0, 1))
-    edge_weight = edge_t * edge_t * (3.0 - 2.0 * edge_t)
-    outward = max(0.0, math.copysign(1.0, y) * math.sin(yaw)) if y else 0.0
-    expected = command.copy()
-    expected[2] = np.clip(float(command[2]) + lane_weight * error, -max_wz, max_wz)
-    expected[0] *= 1.0 - edge_weight * outward
-    actual = apply_stage3_lane_command(command, np.asarray(pos), yaw, stair_min_x, half_w, max_wz)
-    np.testing.assert_array_equal(actual, expected)
+    actual = apply_stage3_lane_command(command, np.asarray(pos), yaw, 1.60, 0.45, 0.55)
+    np.testing.assert_allclose(actual, expected, atol=1e-6)
     assert actual.dtype == np.float32 and actual is not command
 
 

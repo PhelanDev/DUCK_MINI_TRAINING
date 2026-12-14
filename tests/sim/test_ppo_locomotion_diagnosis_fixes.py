@@ -456,7 +456,7 @@ def test_deterministic_evaluation_repeats_same_episode_seeds():
     from tools.train.train_ppo import ActorCritic, RunningMeanStd, evaluate_deterministic_rollout
     from sim.env.run_parallel_sim import ParallelSimRunner
     model = ActorCritic(squash_actions=True)
-    runner = ParallelSimRunner('src/robot/cyberduck_v2.xml', num_envs=1)
+    runner = ParallelSimRunner('src/robot/cyberduck_v2.xml', num_envs=1, terrain_mode='curriculum')
     rms = RunningMeanStd(37)
     try:
         kwargs = dict(model=model, obs_rms=rms, model_path=runner.model_path, stage=0,

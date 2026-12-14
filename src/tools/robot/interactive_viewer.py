@@ -90,13 +90,14 @@ except Exception:
     extract_filtered_lidar_ranges = None
 
 try:
-    from sim.behaviors.active_head_scanner import ActiveHeadScanner
+    from sim.behaviors.active_head_scanner import ActiveHeadScanner, rangefinder_world_hit_kwargs
     from sim.behaviors.nav_planner import (
         LidarWaypointPlanner, NavPlannerConfig, curriculum_lookahead,
         apply_stage3_lane_command, slew_limit_stage3_command,
     )
 except Exception:
     ActiveHeadScanner = None
+    rangefinder_world_hit_kwargs = None
     LidarWaypointPlanner = None
     NavPlannerConfig = None
 
@@ -854,7 +855,7 @@ def _init_viewer_nav_context(
         "scanner": ActiveHeadScanner(max_range_m=2.0) if ActiveHeadScanner is not None else None,
         "planner": (
             LidarWaypointPlanner(
-                NavPlannerConfig(safe_dist=0.45, max_vx=0.25, max_wz=0.55, robot_radius=0.14)
+                NavPlannerConfig.curriculum()
                 if stage3_active else NavPlannerConfig(safe_dist=0.75, max_vx=0.25, max_wz=0.55)
             )
             if (LidarWaypointPlanner is not None and NavPlannerConfig is not None)
@@ -880,6 +881,7 @@ def _init_viewer_nav_context(
         "stair_max_x": stair_max_x,
         "stair_half_w": stair_half_w,
         "last_stage3_cmd": np.zeros(3, dtype=np.float32),
+        "stage3_escape_yaw": 0.0,
         "control_dt": float(control_dt),
     }
 
@@ -890,6 +892,7 @@ def _reset_viewer_nav_state(nav_ctx: Dict[str, Any]) -> None:
         nav_ctx["scanner"].reset()
     if "last_stage3_cmd" in nav_ctx:
         nav_ctx["last_stage3_cmd"][:] = 0.0
+        nav_ctx["stage3_escape_yaw"] = 0.0
     nav_ctx.update(goal_hold_steps=0, in_goal_zone=False, goal_reached=False,
                    out_of_bounds=False, fail_reason=None, task_status="WALK",
                    command=(0.0, 0.0, 0.0), head_scan=None)
@@ -920,6 +923,7 @@ def _update_viewer_goal_grade(model, data, nav_ctx, base_cmd_vel) -> str:
         nav_ctx["command"] = (0.0, 0.0, 0.0)
         nav_ctx["head_scan"] = None
         nav_ctx["last_stage3_cmd"][:] = 0.0
+        nav_ctx["stage3_escape_yaw"] = 0.0
         nav_ctx["goal_reached"] = nav_ctx["goal_hold_steps"] >= nav_ctx["goal_hold_required_steps"]
         status = "PASS" if nav_ctx["goal_reached"] else "HOLD"
     else:
@@ -958,11 +962,26 @@ def _step_viewer_nav(
     if not nav_ctx["enabled"]:
         return tuple(float(x) for x in base_cmd_vel), None, tof_m
 
-    head_yaw = float(data.sensordata[12]) if len(data.sensordata) > 13 else 0.0
-    head_pitch = float(data.sensordata[13]) if len(data.sensordata) > 13 else 0.0
     pos_xy = np.asarray(data.qpos[:2], dtype=np.float32)
     yaw = float(quat_to_yaw(data.qpos[3:7]))
-    nav_ctx["scanner"].update(head_yaw, head_pitch, tof_m, sim_time_s, pos_xy=pos_xy, yaw=yaw)
+    head_yaw = float(data.sensordata[12]) if len(data.sensordata) > 13 else 0.0
+    head_pitch = float(data.sensordata[13]) if len(data.sensordata) > 13 else 0.0
+    ray_kwargs = {}
+    site_id = int(nav_ctx.get("tof_site_id", -1))
+    if (
+        nav_ctx.get("stage3_active", False)
+        and site_id >= 0
+        and rangefinder_world_hit_kwargs is not None
+        and hasattr(data, "site_xpos")
+        and hasattr(data, "site_xmat")
+    ):
+        ray_kwargs = rangefinder_world_hit_kwargs(
+            tof_m, float(getattr(nav_ctx["scanner"], "max_range_m", 2.0)),
+            data.site_xpos[site_id], data.site_xmat[site_id], yaw + head_yaw,
+        )
+    nav_ctx["scanner"].update(
+        head_yaw, head_pitch, tof_m, sim_time_s, pos_xy=pos_xy, yaw=yaw, **ray_kwargs
+    )
     rays = nav_ctx["scanner"].get_virtual_rays(sim_time_s, pos_xy=pos_xy, yaw=yaw)
     if nav_ctx.get("stage3_active", False):
         lookahead = curriculum_lookahead(float(pos_xy[1]))
@@ -977,10 +996,14 @@ def _step_viewer_nav(
             goal_xy=eff_goal,
             lidar_ranges=rays,
             continuous_steering=True,
+            escape_hint=nav_ctx.get("stage3_escape_yaw", 0.0),
         )
+        nav_ctx["stage3_escape_yaw"] = float(nav_cmd[2]) if nav_cmd[0] <= 1e-5 else 0.0
+        cfg = nav_ctx["planner"].cfg
         nav_cmd = apply_stage3_lane_command(
             nav_cmd, pos_xy, yaw, nav_ctx["stair_min_x"], nav_ctx["stair_half_w"],
-            nav_ctx["planner"].cfg.max_wz,
+            cfg.max_wz, lidar_ranges=rays, safe_dist=cfg.safe_dist,
+            stop_dist=cfg.stop_dist, max_range=cfg.max_range,
         )
         nav_cmd = slew_limit_stage3_command(nav_cmd, nav_ctx["last_stage3_cmd"], nav_ctx.get("control_dt", 0.02))
         nav_ctx["last_stage3_cmd"][:] = nav_cmd

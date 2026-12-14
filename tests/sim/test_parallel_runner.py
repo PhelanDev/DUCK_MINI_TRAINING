@@ -380,6 +380,29 @@ def test_parallel_sim_reset_nominal_stance():
         runner.close()
 
 
+@pytest.mark.parametrize("stage", [2, 3])
+def test_stand_still_overrides_navigation_and_releases_on_walk_reset(stage):
+    runner = ParallelSimRunner(num_envs=2, stage=stage, terrain_mode="curriculum", stand_still=True)
+    try:
+        for obs in (runner.reset(), runner.step_arrays(np.zeros((2, 8)))[0]):
+            np.testing.assert_array_equal(obs[:, 6:9], 0)
+        runner.update_nav_commands()
+        np.testing.assert_array_equal(runner.commands, 0)
+        assert not runner.ep_goal_task.any()
+        runner.set_stand_still(False)
+        walking = runner.reset()
+        assert (walking[:, 6] > 0).all()
+        assert runner.ep_goal_task.all()
+        runner.goal_hold_reward_progress[:] = 10.0
+        runner.set_stand_still(True)
+        obs, *_ = runner.step_arrays(np.zeros((2, 8)))
+        np.testing.assert_array_equal(obs[:, 6:9], 0)
+        np.testing.assert_array_equal(runner.goal_hold_reward_progress, 0)
+        assert not runner.ep_goal_task.any()
+    finally:
+        runner.close()
+
+
 def test_parallel_sim_stand_still_mode():
     """Verify that when stand_still=True, all velocity commands remain zero across resets."""
     runner = ParallelSimRunner(

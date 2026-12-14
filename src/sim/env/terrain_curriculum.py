@@ -45,6 +45,9 @@ FRONT_SLALOM_PILLARS: Tuple[str, ...] = (
     "pillar_back",
 )
 
+# Progressive Stage 3 riser heights in meters, ending at the default height.
+STAGE3_SUBCURRICULUM_HEIGHTS: Tuple[float, ...] = (0.004, 0.006, 0.008, 0.010)
+
 # A leading sole reaches the first riser about 14cm before the trunk does.
 STAGE3_STAIR_APPROACH_LEAD_M = 0.15
 STAGE3_CLIMB_SPAWN_GEOMS = ("stair_step_1", "stair_step_2")
@@ -207,10 +210,23 @@ def _apply_stairs_layout(model: mujoco.MjModel, step_h: float, x_offset: float) 
             model.geom_pos[gid, 2] = 0.005 - half_z
 
 
-def apply_stage(model: mujoco.MjModel, stage: int) -> None:
-    """Apply dedicated stage map layout to MuJoCo model geom_pos (idempotent)."""
+def apply_stage(
+    model: mujoco.MjModel, stage: int, *, stair_step_h: Optional[float] = None,
+) -> None:
+    """Apply an idempotent stage layout, optionally overriding Stage 3 riser height.
+
+    The override must be finite and positive, in meters. Omitting it restores
+    the stage's configured height (0.010 m for Stage 3) without mutating STAGES.
+    """
     stage_idx = max(0, min(int(stage), len(STAGES) - 1))
     cfg = get_stage_config(stage)
+    step_h = cfg.stair_step_h
+    if stair_step_h is not None:
+        if cfg.stage_id != 3:
+            raise ValueError("stair_step_h override is only supported for Stage 3")
+        step_h = float(stair_step_h)
+        if not np.isfinite(step_h) or step_h <= 0.0:
+            raise ValueError("stair_step_h must be finite and positive")
     active_set = set(cfg.active_pillars) if cfg.pillar_scale > 0.0 else set()
 
     for name, base_pos in _BASE_PILLAR_POS.items():
@@ -229,9 +245,9 @@ def apply_stage(model: mujoco.MjModel, stage: int) -> None:
         else:
             model.geom_pos[gid, 2] = -0.60
 
-    _apply_stairs_layout(model, step_h=cfg.stair_step_h, x_offset=cfg.stair_x_offset)
+    _apply_stairs_layout(model, step_h=step_h, x_offset=cfg.stair_x_offset)
 
-    z_top = 0.005 if cfg.stair_step_h > 0.0 else 0.0
+    z_top = 0.005 if step_h > 0.0 else 0.0
     arch_y = min(1.12, max(cfg.goal_half_y + 0.08, cfg.corridor_half_y))
     lane_x = 0.5 * (cfg.track_min_x + cfg.track_max_x)
     lane_half_x = 0.5 * (cfg.track_max_x - cfg.track_min_x)

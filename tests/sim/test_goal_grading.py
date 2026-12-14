@@ -18,6 +18,29 @@ def place(runner, x, y=0.0, yaw=0.0, z=0.202):
     mujoco.mj_forward(runner.model, data)
 
 
+@pytest.mark.parametrize("fast", [False, True])
+def test_interrupted_goal_holds_pay_nothing_until_completion(monkeypatch, fast):
+    runner = ParallelSimRunner(num_envs=1, stage=3, terrain_mode="curriculum", max_episode_steps=200)
+    try:
+        monkeypatch.setattr(runner, "_step_subrange", lambda *args: None)
+        actions = np.zeros((1, 8), dtype=np.float32)
+        cfg = get_stage_config(3)
+        edge = cfg.goal_x - cfg.goal_half_x
+        paid = []
+        for i in range(151):
+            place(runner, edge - 0.0002 if i in (49, 99) else edge + 0.0002)
+            _, _, done, info = runner.step(actions, fast=fast)
+            terms = info["reward_components"] if fast else info[0]["reward_components"]
+            paid.append(terms["goal_hold_reward"])
+            assert bool(done[0]) == (i == 149)
+            assert terms["goal_reached_bonus"] == (100 if i == 149 else 0)
+        np.testing.assert_array_equal(paid[:149], 0)
+        assert paid[149] == pytest.approx(24 * runner.goal_hold_required_steps)
+        assert paid[150] == 0
+    finally:
+        runner.close()
+
+
 @pytest.mark.parametrize("stage", range(4))
 @pytest.mark.parametrize("fast", [False, True])
 def test_goal_entry_holds_stop_for_one_second_and_bootstraps(monkeypatch, stage, fast):
@@ -41,7 +64,9 @@ def test_goal_entry_holds_stop_for_one_second_and_bootstraps(monkeypatch, stage,
                 np.testing.assert_array_equal(runner.last_stage3_commands[0], 0)
             terms = info["reward_components"] if fast else info[0]["reward_components"]
             assert terms["heading_penalty"] == 0
-            assert terms["goal_hold_reward"] == pytest.approx(24)
+            assert terms["goal_hold_reward"] == pytest.approx(
+                24 * runner.goal_hold_required_steps if tick == 50 else 0
+            )
             assert terms["goal_reached_bonus"] == (100 if tick == 50 else 0)
             assert terms["miss_goal_penalty"] == 0
         if fast:
@@ -180,10 +205,12 @@ def test_stage_changes_resolve_default_goal_and_clear_goal_buffers():
         try:
             runner.in_goal_zone[:] = True
             runner.goal_hold_steps[:] = 10
+            runner.goal_hold_reward_progress[:] = 10.0
             runner.set_stage(2)
             assert runner.nav_goal_xy == (custom_goal or stage_goal_xy(2))
             np.testing.assert_array_equal(runner.in_goal_zone, False)
             np.testing.assert_array_equal(runner.goal_hold_steps, 0)
+            np.testing.assert_array_equal(runner.goal_hold_reward_progress, 0)
             np.testing.assert_array_equal(runner.ep_goal_task, False)
             np.testing.assert_array_equal(runner.ep_base_walk_vx, 0)
             runner.reset()
