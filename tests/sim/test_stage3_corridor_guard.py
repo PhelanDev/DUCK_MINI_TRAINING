@@ -92,7 +92,7 @@ def test_stage3_edge_braking_is_smooth_and_heading_sensitive(runner):
 
 @pytest.mark.parametrize(
     "stage,terrain_mode",
-    [(0, "curriculum"), (1, "curriculum"), (2, "curriculum"), (3, "flat"), (3, "stairs")],
+    [(0, "curriculum"), (1, "curriculum"), (2, "hurdles"), (3, "flat"), (3, "stairs")],
 )
 def test_other_stages_and_terrain_modes_do_not_use_stage3_command_slew(stage, terrain_mode):
     sim = ParallelSimRunner(

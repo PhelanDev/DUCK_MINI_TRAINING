@@ -303,7 +303,7 @@ def test_stage_horizon_fits_command_speed_with_hold_and_startup_margin(stage):
 @pytest.mark.parametrize("terrain", ["curriculum", "flat", "stairs", "hurdles"])
 def test_reward_protocol_migrates_once_without_comparing_old_scores(terrain, stage):
     protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, terrain, 37, True, stage=stage)
-    curriculum_version = 16 if stage == 3 else 13
+    curriculum_version = 16 if stage == 3 else 17 if stage == 2 else 13
     assert protocol["version"] == (curriculum_version if terrain == "curriculum" else 7)
     assert protocol["reward_weights"] == _DEFAULT_CFG.REWARD_WEIGHTS
     old_protocol = {k: v for k, v in protocol.items() if k != "reward_weights"}

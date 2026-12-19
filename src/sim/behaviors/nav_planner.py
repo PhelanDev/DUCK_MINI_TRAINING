@@ -119,6 +119,7 @@ class LidarWaypointPlanner:
         lidar_ranges: Optional[np.ndarray] = None,
         continuous_steering: bool = False,
         escape_hint: float = 0.0,
+        throttle_near_goal: bool = True,
     ) -> np.ndarray:
         """Compute navigation command [vx, vy, wz] towards goal with 5-ray gap steering."""
         if self.is_goal_reached(pos_xy, goal_xy):
@@ -249,7 +250,7 @@ class LidarWaypointPlanner:
         eff_fwd_clearance = float(np.min(eff_ranges[1:4]))
         clearance_scale = float(np.clip(eff_fwd_clearance / max(self.cfg.safe_dist, 1e-4), 0.35, 1.0))
         heading_scale = max(0.0, float(np.cos(target_steer)))
-        dist_scale = min(1.0, max(0.55, dist))
+        dist_scale = min(1.0, max(0.55, dist)) if throttle_near_goal else 1.0
 
         vx = float(np.clip(self.cfg.max_vx * clearance_scale * heading_scale * dist_scale, 0.0, self.cfg.max_vx))
         if continuous_steering:
@@ -267,10 +268,12 @@ class LidarWaypointPlanner:
         lidar_ranges: Optional[np.ndarray] = None,
         continuous_steering: bool = False,
         escape_hint: float = 0.0,
+        throttle_near_goal: bool = True,
     ) -> np.ndarray:
         """Compute navigation command extracting heading yaw from quaternion [w, x, y, z]."""
         yaw = float(quat_to_yaw(quat_wxyz))
         return self.compute_command(
             pos_xy, yaw, goal_xy, lidar_ranges,
             continuous_steering=continuous_steering, escape_hint=escape_hint,
+            throttle_near_goal=throttle_near_goal,
         )

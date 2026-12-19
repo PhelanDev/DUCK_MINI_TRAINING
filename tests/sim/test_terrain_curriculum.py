@@ -35,7 +35,7 @@ ARENA_WALLS = ["arena_wall_east", "arena_wall_west", "arena_wall_north", "arena_
 @pytest.mark.parametrize("stage,goal,half_y,bounds,corridor,horizon", [
     (0, 2.0, 0.35, (-0.50, 2.60), 0.50, 750),
     (1, 2.6, 0.35, (-0.50, 3.10), 0.50, 900),
-    (2, 3.6, 0.45, (-1.10, 4.20), 1.05, 1200),
+    (2, 3.6, 0.45, (-1.10, 4.20), 1.05, 1500),
     (3, 3.7, 0.35, (-1.00, 4.25), 0.95, 1200),
 ])
 def test_stage_goal_track_and_horizon_contract(stage, goal, half_y, bounds, corridor, horizon):
@@ -670,7 +670,7 @@ def test_navigation_initializes_commands_on_full_and_partial_resets(monkeypatch,
         assert runner._nav_active() is active
         expected_full_reset = (
             [[0], [1]]
-            if mode == "curriculum" and stage == 3 and active
+            if mode == "curriculum" and stage in (2, 3) and active
             else ([[0], [1], [0, 1]] if active else [])
         )
         assert calls == expected_full_reset
@@ -681,7 +681,7 @@ def test_navigation_initializes_commands_on_full_and_partial_resets(monkeypatch,
         runner.reset([1])
         expected_partial_reset = (
             [[1]]
-            if mode == "curriculum" and stage == 3 and active
+            if mode == "curriculum" and stage in (2, 3) and active
             else ([[1], [1]] if active else [])
         )
         assert calls == expected_partial_reset

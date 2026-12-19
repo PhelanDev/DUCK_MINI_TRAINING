@@ -366,7 +366,9 @@ def test_stage3_refresh_leaves_at_least_half_the_layout_for_full_episode():
     from tools.train.train_ppo import effective_pillar_refresh_interval
     assert effective_pillar_refresh_interval(5, 256, 1200, "curriculum", 3) == 10
     assert effective_pillar_refresh_interval(20, 256, 1200, "curriculum", 3) == 20
-    assert effective_pillar_refresh_interval(1, 8, 1200, "curriculum", 2) == 1
+    assert effective_pillar_refresh_interval(5, 256, 1500, "curriculum", 2) == 12
+    assert effective_pillar_refresh_interval(20, 256, 1500, "curriculum", 2) == 20
+    assert effective_pillar_refresh_interval(1, 8, 900, "curriculum", 1) == 1
     assert effective_pillar_refresh_interval(1, 8, 500, "flat", 3) == 1
 
 

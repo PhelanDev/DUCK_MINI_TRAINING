@@ -1919,13 +1919,13 @@ def test_train_ppo_defaults_to_stairs_and_forwards_delay_to_eval_runner(monkeypa
     assert res["metrics"]["evaluation_protocol"]["max_action_delay"] == 2
 
 
-@pytest.mark.parametrize("stage,steps", [(0, 750), (1, 900), (2, 1200), (3, 1200)])
+@pytest.mark.parametrize("stage,steps", [(0, 750), (1, 900), (2, 1500), (3, 1200)])
 def test_curriculum_protocol_has_shared_goal_and_horizon(stage, steps):
     import tools.train.train_ppo as ppo
     from sim.env.terrain_curriculum import stage_goal_xy
 
     protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=stage)
-    assert protocol["version"] == (16 if stage == 3 else 13)
+    assert protocol["version"] == (16 if stage == 3 else 17 if stage == 2 else 13)
     assert protocol["max_steps"] == steps
     assert protocol["goal_xy"] == list(stage_goal_xy(stage))
     assert protocol["goal_hold_s"] == 1.0 and protocol["strict_goal_selection"] is True
@@ -1949,7 +1949,7 @@ def test_all_curriculum_stages_migrate_older_protocols(stage, version, old_steps
     previous = dict(stage=stage, protocol=old, det_distance_x=1.8, det_reward=4)
     candidate = dict(previous, protocol=protocol, det_distance_x=1.5, det_reward=2)
     expected = (True, "upgraded_curriculum_selection_protocol")
-    if version >= 7 and old_steps != protocol["max_steps"]:
+    if version >= 7 and old_steps != protocol["max_steps"] and not (stage == 2 and old_steps == 1200):
         expected = (False, "incompatible_evaluation_protocol")
     assert ppo.select_deterministic_candidate(candidate, previous) == expected
     assert ppo.select_deterministic_candidate(previous, candidate) == (False, "incompatible_evaluation_protocol")
@@ -2067,7 +2067,9 @@ def test_ppo_deterministic_evaluation_horizon_contract():
     assert stage3_protocol["goal_xy"] == [3.7, 0.0]
     assert stage3_protocol["goal_hold_s"] == 1.0
     assert stage3_protocol["max_steps"] == 1200
-    assert ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=2)["max_steps"] == 1200
+    stage2_protocol = ppo.deterministic_eval_protocol(ppo.DEFAULT_MODEL_PATH, "curriculum", 37, True, stage=2)
+    assert stage2_protocol["version"] == 17
+    assert stage2_protocol["max_steps"] == 1500
     assert ppo.evaluate_deterministic_rollout.__defaults__[2] == 500
     assert inspect.signature(ppo.evaluate_deterministic_rollout).parameters["max_steps"].default == 500
     tree = ast.parse(inspect.getsource(ppo.train_ppo))
@@ -2105,7 +2107,7 @@ def test_deterministic_protocol_pillar_settings_are_stage3_only(terrain, stage):
     if terrain == "curriculum" and stage == 3:
         assert randomized == dict(nominal, randomize_pillars=True, pillar_density=0.8, pillar_jitter=0.04)
     else:
-        assert nominal["version"] == (13 if terrain == "curriculum" else 7)
+        assert nominal["version"] == (17 if (terrain == "curriculum" and stage == 2) else 13 if terrain == "curriculum" else 7)
         assert nominal["max_steps"] == ppo.stage_max_episode_steps(stage, terrain)
         assert randomized == nominal
 

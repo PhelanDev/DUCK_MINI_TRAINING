@@ -408,7 +408,10 @@ def _assert_reset_observations_rebuilt(events):
     (21, False, 2, [0]),
     (21, True, 0, [0]),
 ])
-def test_train_ppo_pillar_reset_cadence(ppo_reset_probe, iterations, enabled, stage, expected_resets):
+def test_train_ppo_pillar_reset_cadence(ppo_reset_probe, monkeypatch, iterations, enabled, stage, expected_resets):
+    import tools.train.train_ppo as ppo
+
+    monkeypatch.setattr(ppo, "effective_pillar_refresh_interval", lambda requested, *_: int(requested))
     probe = ppo_reset_probe
     probe.run(max_iterations=iterations, randomize_pillars=enabled, start_stage=stage)
     assert [event[1] for event in probe.events if event[0] == "reset"] == expected_resets
@@ -416,7 +419,10 @@ def test_train_ppo_pillar_reset_cadence(ppo_reset_probe, iterations, enabled, st
     _assert_reset_observations_rebuilt(probe.events)
 
 
-def test_train_ppo_pillar_reset_cadence_is_relative_to_resume(ppo_reset_probe):
+def test_train_ppo_pillar_reset_cadence_is_relative_to_resume(ppo_reset_probe, monkeypatch):
+    import tools.train.train_ppo as ppo
+
+    monkeypatch.setattr(ppo, "effective_pillar_refresh_interval", lambda requested, *_: int(requested))
     probe = ppo_reset_probe
     probe.run(max_iterations=6)
     probe.events.clear()
@@ -429,7 +435,10 @@ def test_train_ppo_pillar_reset_cadence_is_relative_to_resume(ppo_reset_probe):
 
 
 @pytest.mark.parametrize("interval", [1, 3])
-def test_train_ppo_custom_pillar_reset_cadence_survives_resume(ppo_reset_probe, interval):
+def test_train_ppo_custom_pillar_reset_cadence_survives_resume(ppo_reset_probe, monkeypatch, interval):
+    import tools.train.train_ppo as ppo
+
+    monkeypatch.setattr(ppo, "effective_pillar_refresh_interval", lambda requested, *_: int(requested))
     probe = ppo_reset_probe
     probe.run(max_iterations=2)
     probe.events.clear()

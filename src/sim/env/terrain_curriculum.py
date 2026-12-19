@@ -128,7 +128,7 @@ STAGES: List[Stage] = [
         map_name="map2_slalom_16",
         goal_x=3.60, goal_y=0.0, goal_half_x=0.25, goal_half_y=0.45,
         track_min_x=-1.10, track_max_x=4.20, corridor_half_y=1.05,
-        max_episode_steps=1200,
+        max_episode_steps=1500,
     ),
     Stage(
         stage_id=3,

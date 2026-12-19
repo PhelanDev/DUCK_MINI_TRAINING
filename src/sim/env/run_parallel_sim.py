@@ -770,6 +770,7 @@ class ParallelSimRunner:
             self.in_goal_zone[:] = False
             self.goal_hold_steps[:] = 0
             self.goal_hold_reward_progress[:] = 0.0
+            self.last_stage3_commands[:] = 0.0
             self.stage3_escape_yaw[:] = 0.0
             self.stage3_progress_history[:] = 0.0
             self.stage3_progress_index[:] = 0
@@ -886,7 +887,7 @@ class ParallelSimRunner:
         head_pitch = float(d.sensordata[13]) if len(d.sensordata) > 13 else 0.0
         yaw = float(quat_to_yaw(d.qpos[3:7]))
         ray_kwargs = {}
-        if self.terrain_mode == "curriculum" and self.curriculum_stage == 3 and self.head_tof_site_id >= 0:
+        if self.terrain_mode == "curriculum" and self.curriculum_stage in (2, 3) and self.head_tof_site_id >= 0:
             ray_kwargs = rangefinder_world_hit_kwargs(
                 rng_m, lidar_max, d.site_xpos[self.head_tof_site_id],
                 d.site_xmat[self.head_tof_site_id], yaw + head_yaw,
@@ -942,6 +943,12 @@ class ParallelSimRunner:
             and self.curriculum_stage == 3
             and self._has_active_stairs()
         )
+        stage2_active = (
+            self.terrain_mode == "curriculum"
+            and self.curriculum_stage == 2
+            and self._has_active_obstacles()
+        )
+        smooth_nav_active = stage3_active or stage2_active
 
         for idx_k, env_idx in enumerate(indices):
             if self.in_goal_zone[env_idx] or self.ep_flat_retention[env_idx]:
@@ -979,7 +986,7 @@ class ParallelSimRunner:
 
             lookahead = (
                 curriculum_lookahead(float(pos_xy[1]))
-                if stage3_active
+                if smooth_nav_active
                 else (0.55 if abs(float(pos_xy[1])) > 0.22 else 0.85)
             )
             eff_goal_xy = (
@@ -990,17 +997,20 @@ class ParallelSimRunner:
                 if self.terrain_mode == "curriculum" and float(goal_xy[0]) > float(pos_xy[0])
                 else goal_xy
             )
+            planner_kwargs = {"throttle_near_goal": False} if stage2_active else {}
             cmd = self.nav_planner.compute_command_from_quat(
                 pos_xy=pos_xy,
                 quat_wxyz=quat_wxyz,
                 goal_xy=eff_goal_xy,
                 lidar_ranges=raw_ray,
-                continuous_steering=stage3_active,
-                escape_hint=(float(self.stage3_escape_yaw[env_idx]) if stage3_active else 0.0),
+                continuous_steering=smooth_nav_active,
+                escape_hint=(float(self.stage3_escape_yaw[env_idx]) if smooth_nav_active else 0.0),
+                **planner_kwargs,
             )
-            if stage3_active:
+            if smooth_nav_active:
                 self.stage3_escape_yaw[env_idx] = cmd[2] if cmd[0] <= 1e-5 else 0.0
-                cmd = self._stage3_lane_command(cmd, pos_xy, yaw, lidar_ranges=raw_ray)
+                if stage3_active:
+                    cmd = self._stage3_lane_command(cmd, pos_xy, yaw, lidar_ranges=raw_ray)
                 self.last_stage3_commands[env_idx] = slew_limit_stage3_command(
                     cmd, self.last_stage3_commands[env_idx], self.control_dt
                 )
@@ -1376,8 +1386,10 @@ class ParallelSimRunner:
 
         if self._nav_active() and not (
             self.terrain_mode == "curriculum"
-            and self.curriculum_stage == 3
-            and self._has_active_stairs()
+            and (
+                (self.curriculum_stage == 3 and self._has_active_stairs())
+                or (self.curriculum_stage == 2 and self._has_active_obstacles())
+            )
         ):
             self.update_nav_commands(env_indices=indices)
 

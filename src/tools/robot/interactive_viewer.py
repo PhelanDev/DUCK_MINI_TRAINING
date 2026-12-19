@@ -850,13 +850,15 @@ def _init_viewer_nav_context(
     enabled = bool(use_nav) if use_nav is not None else bool(policy is not None and has_active_pillars)
     can_scan = enabled and (ActiveHeadScanner is not None) and (LidarWaypointPlanner is not None) and (tof_sensor_adr >= 0)
     stage3_active = bool(can_scan and has_active_pillars and has_active_stairs)
+    stage2_active = bool(can_scan and has_active_pillars and not has_active_stairs and int(stage) == 2)
+    smooth_nav_active = bool(stage3_active or stage2_active)
     return {
         "enabled": can_scan,
         "scanner": ActiveHeadScanner(max_range_m=2.0) if ActiveHeadScanner is not None else None,
         "planner": (
             LidarWaypointPlanner(
                 NavPlannerConfig.curriculum()
-                if stage3_active else NavPlannerConfig(safe_dist=0.75, max_vx=0.25, max_wz=0.55)
+                if smooth_nav_active else NavPlannerConfig(safe_dist=0.75, max_vx=0.25, max_wz=0.55)
             )
             if (LidarWaypointPlanner is not None and NavPlannerConfig is not None)
             else None
@@ -876,6 +878,7 @@ def _init_viewer_nav_context(
         "command": (0.0, 0.0, 0.0),
         "head_scan": None,
         "max_episode_steps": stage_max_episode_steps(stage),
+        "stage2_active": stage2_active,
         "stage3_active": stage3_active,
         "stair_min_x": stair_min_x,
         "stair_max_x": stair_max_x,
@@ -966,10 +969,13 @@ def _step_viewer_nav(
     yaw = float(quat_to_yaw(data.qpos[3:7]))
     head_yaw = float(data.sensordata[12]) if len(data.sensordata) > 13 else 0.0
     head_pitch = float(data.sensordata[13]) if len(data.sensordata) > 13 else 0.0
+    stage3_active = bool(nav_ctx.get("stage3_active", False))
+    stage2_active = bool(nav_ctx.get("stage2_active", False))
+    smooth_nav = stage3_active or stage2_active
     ray_kwargs = {}
     site_id = int(nav_ctx.get("tof_site_id", -1))
     if (
-        nav_ctx.get("stage3_active", False)
+        smooth_nav
         and site_id >= 0
         and rangefinder_world_hit_kwargs is not None
         and hasattr(data, "site_xpos")
@@ -983,13 +989,14 @@ def _step_viewer_nav(
         head_yaw, head_pitch, tof_m, sim_time_s, pos_xy=pos_xy, yaw=yaw, **ray_kwargs
     )
     rays = nav_ctx["scanner"].get_virtual_rays(sim_time_s, pos_xy=pos_xy, yaw=yaw)
-    if nav_ctx.get("stage3_active", False):
+    if smooth_nav:
         lookahead = curriculum_lookahead(float(pos_xy[1]))
         goal_arr = np.asarray(nav_ctx["nav_goal_xy"], dtype=np.float32)[:2]
         eff_goal = (
             np.array([min(float(goal_arr[0]), float(pos_xy[0]) + lookahead), float(goal_arr[1])], dtype=np.float32)
             if float(goal_arr[0]) > float(pos_xy[0]) else goal_arr
         )
+        planner_kwargs = {"throttle_near_goal": False} if stage2_active else {}
         nav_cmd = nav_ctx["planner"].compute_command_from_quat(
             pos_xy=pos_xy,
             quat_wxyz=np.asarray(data.qpos[3:7], dtype=np.float32),
@@ -997,14 +1004,16 @@ def _step_viewer_nav(
             lidar_ranges=rays,
             continuous_steering=True,
             escape_hint=nav_ctx.get("stage3_escape_yaw", 0.0),
+            **planner_kwargs,
         )
         nav_ctx["stage3_escape_yaw"] = float(nav_cmd[2]) if nav_cmd[0] <= 1e-5 else 0.0
-        cfg = nav_ctx["planner"].cfg
-        nav_cmd = apply_stage3_lane_command(
-            nav_cmd, pos_xy, yaw, nav_ctx["stair_min_x"], nav_ctx["stair_half_w"],
-            cfg.max_wz, lidar_ranges=rays, safe_dist=cfg.safe_dist,
-            stop_dist=cfg.stop_dist, max_range=cfg.max_range,
-        )
+        if stage3_active:
+            cfg = nav_ctx["planner"].cfg
+            nav_cmd = apply_stage3_lane_command(
+                nav_cmd, pos_xy, yaw, nav_ctx["stair_min_x"], nav_ctx["stair_half_w"],
+                cfg.max_wz, lidar_ranges=rays, safe_dist=cfg.safe_dist,
+                stop_dist=cfg.stop_dist, max_range=cfg.max_range,
+            )
         nav_cmd = slew_limit_stage3_command(nav_cmd, nav_ctx["last_stage3_cmd"], nav_ctx.get("control_dt", 0.02))
         nav_ctx["last_stage3_cmd"][:] = nav_cmd
     else:

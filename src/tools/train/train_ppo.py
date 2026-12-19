@@ -445,13 +445,13 @@ def deterministic_eval_horizon(stage: int, terrain_mode: str) -> int:
 def effective_pillar_refresh_interval(
     requested: int, rollout_steps: int, max_episode_steps: int, terrain_mode: str, stage: int,
 ) -> int:
-    """Give Stage 3 at least two episode horizons between shared-layout resets.
+    """Give Stage 2 and Stage 3 at least two episode horizons between shared-layout resets.
 
     Episodes start asynchronously after failures. One horizon per layout would
     censor nearly every later full-course attempt; two lets any attempt starting
     in the first half finish, including its goal hold. Other stages keep cadence.
     """
-    if terrain_mode == "curriculum" and stage == 3:
+    if terrain_mode == "curriculum" and int(stage) in (2, 3):
         return max(int(requested), math.ceil(2 * max_episode_steps / rollout_steps))
     return int(requested)
 
@@ -459,8 +459,14 @@ def effective_pillar_refresh_interval(
 def _deterministic_eval_version(terrain_mode: str, stage: int) -> int:
     if terrain_mode != "curriculum":
         return 7
+    stage_idx = int(stage)
     # v16 restores geometry-based lane guidance for Stage 3.
-    return 16 if int(stage) == 3 else 13
+    if stage_idx == 3:
+        return 16
+    # v17 enables smooth site-ToF nav, unthrottled cruise, and 1500-step horizon for Stage 2.
+    if stage_idx == 2:
+        return 17
+    return 13
 
 
 def deterministic_eval_protocol(
@@ -542,6 +548,13 @@ def select_deterministic_candidate(candidate, previous):
             migration_fields.add("benchmark_parameters")
         if curriculum and candidate["stage"] == 3 and old_version < new_version:
             migration_fields.add("goal_hold_scoring")
+        if (
+            curriculum
+            and candidate["stage"] == 2
+            and old_version < 17
+            and old_protocol.get("max_steps") == 1200
+        ):
+            migration_fields.add("max_steps")
         if curriculum and old_version < 10:
             migration_fields.add("stair_approach_lead_m")
         if curriculum and old_version < 7:
@@ -552,7 +565,7 @@ def select_deterministic_candidate(candidate, previous):
         new_comparable = {k: v for k, v in new_protocol.items() if k not in migration_fields}
         if not (
             old_version < new_version == target_version
-            and old_protocol.get("max_steps") in ((500, 750, 900, 1200) if curriculum else (500,))
+            and old_protocol.get("max_steps") in ((500, 750, 900, 1200, 1500) if curriculum else (500,))
             and old_comparable == new_comparable
         ):
             return False, "incompatible_evaluation_protocol"

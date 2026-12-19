@@ -227,7 +227,7 @@ def test_none_world_hit_preserves_exact_legacy_state(pose):
         )
 
 
-@pytest.mark.parametrize("stage,mode,site_id", [(2, "curriculum", 0), (3, "flat", 0), (3, "curriculum", -1)])
+@pytest.mark.parametrize("stage,mode,site_id", [(1, "curriculum", 0), (3, "flat", 0), (3, "curriculum", -1)])
 def test_runner_outside_stage3_site_path_keeps_exact_legacy_projection(stage, mode, site_id):
     data = SimpleNamespace(
         qpos=np.array([1.2, -0.3, 0.2, 1.0, 0.0, 0.0, 0.0]),

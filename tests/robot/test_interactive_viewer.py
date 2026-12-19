@@ -170,6 +170,74 @@ def test_stage3_viewer_nav_lookahead_lane_slew_and_runner_parity(monkeypatch, po
     np.testing.assert_array_equal(raw_cmd, [np.float32(0.25), np.float32(0.02), np.float32(0.30)])
 
 
+def test_stage2_viewer_nav_matches_runner_config_and_smooth_command(monkeypatch):
+    import math
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import mujoco
+    from sim.behaviors.active_head_scanner import ActiveHeadScanner, rangefinder_world_hit_kwargs
+    from sim.behaviors.nav_planner import curriculum_lookahead, slew_limit_stage3_command
+    from sim.env.run_parallel_sim import ParallelSimRunner
+    from sim.env.terrain_curriculum import apply_stage
+    from tools.robot import interactive_viewer as viewer
+
+    model = mujoco.MjModel.from_xml_path(os.path.join(PROJECT_ROOT, "src/robot/cyberduck_v2.xml"))
+    apply_stage(model, 2)
+    ctx = viewer._init_viewer_nav_context(model, object(), True, control_dt=0.02, stage=2)
+    assert ctx["stage2_active"] is True
+    assert ctx["stage3_active"] is False
+    assert ctx["planner"].cfg == viewer.NavPlannerConfig.curriculum()
+    assert ctx["max_episode_steps"] == 1500
+
+    pos = np.array([2.80, 0.25], dtype=np.float32)
+    yaw = 0.10
+    diagonal = math.sqrt(0.5)
+    data = SimpleNamespace(
+        qpos=np.array([pos[0], pos[1], 0.202, math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)]),
+        sensordata=np.zeros(14),
+        site_xpos=np.array([[2.85, 0.26, 0.30]]),
+        site_xmat=np.array([[diagonal, 0.0, diagonal, diagonal, 0.0, -diagonal, 0.0, 1.0, 0.0]]),
+    )
+    planner = Mock(cfg=viewer.NavPlannerConfig.curriculum())
+    raw_cmd = np.array([0.21, 0.0, 0.25], dtype=np.float32)
+    planner.compute_command_from_quat.return_value = raw_cmd.copy()
+    scanner = ActiveHeadScanner(max_range_m=2.0)
+    monkeypatch.setattr(viewer, "_read_viewer_tof", lambda *args: 0.6)
+    monkeypatch.setattr(
+        viewer,
+        "apply_stage3_lane_command",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("Stage 2 must not apply Stage 3 lane guidance")),
+    )
+    viewer_ctx = dict(
+        enabled=True, stage2_active=True, stage3_active=False, scanner=scanner, planner=planner,
+        nav_goal_xy=(3.60, 0.0), stair_min_x=0.08, stair_half_w=0.45,
+        tof_site_id=0, last_stage3_cmd=np.zeros(3, dtype=np.float32),
+        stage3_escape_yaw=0.0, control_dt=0.02,
+    )
+    cmd, _, tof = viewer._step_viewer_nav(model, data, viewer_ctx, 0.2, (0.2, 0.0, 0.0))
+    kwargs = planner.compute_command_from_quat.call_args.kwargs
+    expected_goal = np.array([min(3.60, float(pos[0]) + curriculum_lookahead(float(pos[1]))), 0.0], dtype=np.float32)
+    assert tof == 0.6
+    assert kwargs["continuous_steering"] is True
+    assert kwargs["throttle_near_goal"] is False
+    np.testing.assert_array_equal(kwargs["goal_xy"], expected_goal)
+    expected_hit = rangefinder_world_hit_kwargs(0.6, 2.0, data.site_xpos[0], data.site_xmat[0], yaw)["hit_world_xy"]
+    np.testing.assert_allclose(scanner._world_hits[2], expected_hit, atol=1e-6)
+    expected_cmd = slew_limit_stage3_command(raw_cmd, np.zeros(3, dtype=np.float32), 0.02)
+    np.testing.assert_allclose(cmd, expected_cmd, atol=1e-7)
+    np.testing.assert_array_equal(viewer_ctx["last_stage3_cmd"], expected_cmd)
+
+    runner = ParallelSimRunner(
+        stage=2, terrain_mode="curriculum", num_envs=1, num_threads=1,
+        max_episode_steps=viewer.stage_max_episode_steps(2),
+    )
+    try:
+        assert runner.nav_planner.cfg == viewer.NavPlannerConfig.curriculum()
+        assert runner.max_episode_steps == ctx["max_episode_steps"] == 1500
+    finally:
+        runner.close()
+
+
 def test_reset_viewer_nav_state_clears_scanner_and_command_in_place():
     from unittest.mock import Mock
     from tools.robot.interactive_viewer import _reset_viewer_nav_state
